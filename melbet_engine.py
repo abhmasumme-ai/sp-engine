@@ -11,6 +11,10 @@ class MelbetEngine:
     DEFAULT_UNDER_TYPES = {2067}
     DEFAULT_WICKET_UNDER_TYPES = {13523}
 
+    # 🚀 Optimized betGUID retry
+    BET_RETRY_SLEEP = 0.15
+    BET_RETRY_COUNT = 4
+
     def __init__(self, page):
         self.page = page
         self.partner = 8
@@ -67,13 +71,11 @@ class MelbetEngine:
 
     @staticmethod
     def _clean_num(v):
-        """'3.50' -> '3.5', '3.0' -> '3', but '10' stays '10' (no stripping without a decimal point)."""
         s = str(v)
         return s.rstrip("0").rstrip(".") if "." in s else s
 
     @staticmethod
     def _param_strings(event):
-        """Normalize all possible param fields into a set of strings."""
         clean = MelbetEngine._clean_num
         ep = event.get("eventParams")
         raw = ep.get("params", []) if isinstance(ep, dict) else []
@@ -97,7 +99,6 @@ class MelbetEngine:
 
     @staticmethod
     def _normalize_number_str(s):
-        """'3.50' → '3.5', '3.0' → '3', '3' → '3'"""
         try:
             f = float(s)
             if f == int(f):
@@ -115,13 +116,7 @@ class MelbetEngine:
                 return True
         return False
 
-    # ---------- fixed conversion: Entity N → Melbet N+1 ----------
     def _over_matches(self, params_set, over_num_entity):
-        """
-        Entity over: 0-indexed (0, 1, 2, ...)
-        Melbet over: 1-indexed (1, 2, 3, ...)
-        Entity N → Melbet N+1
-        """
         if over_num_entity is None:
             return True
 
@@ -147,7 +142,6 @@ class MelbetEngine:
                     pass
         return False
 
-    # ---------- player name matching ----------
     @staticmethod
     def _norm_name(s):
         s = re.sub(r"[^a-z\s]", " ", (s or "").lower())
@@ -155,13 +149,6 @@ class MelbetEngine:
 
     @classmethod
     def name_matches(cls, player_name, subgame_name):
-        """
-        'Virat Kohli' ↔ 'V. Kohli' ধরনের পার্থক্য সামলায়।
-        মিলবে যদি:
-          1) পুরো নাম সাবগেমের নামে থাকে, অথবা
-          2) পদবির ঠিক আগের শব্দটা হয় নামের প্রথম অক্ষর (যেমন 'V Kohli') অথবা হুবহু প্রথম নাম।
-        শুধু পদবি মিললেই চলবে না, যাতে ভুল প্লেয়ারে বেট না বসে।
-        """
         p = cls._norm_name(player_name)
         g = cls._norm_name(subgame_name)
         if not p:
@@ -179,7 +166,6 @@ class MelbetEngine:
                         return True
         return False
 
-    # ---------- classification ----------
     @staticmethod
     def _infer_group_kind(subgame_name: str) -> dict:
         n = (subgame_name or "").lower()
@@ -195,7 +181,6 @@ class MelbetEngine:
             )),
         }
 
-    # ---------- learning ----------
     def _remember_type(self, bet_type: str, ev_type: int):
         if bet_type == "over":
             self._learned_over_types.add(ev_type)
@@ -213,15 +198,9 @@ class MelbetEngine:
     def _candidate_wicket_under_types(self):
         return (self._learned_wicket_under_types or self.DEFAULT_WICKET_UNDER_TYPES) | self.DEFAULT_WICKET_UNDER_TYPES
 
-    # ---------- core finder ----------
     def find_market(self, game_events_data, bet_type, line_value=None,
                     over_num=None, player_name=None, player_id=None,
                     verbose=False):
-        """
-        bet_type: 'over' | 'under' | 'wicket_under'
-        line_value: '3.5' (over/under) or '1.5' (wicket)
-        over_num: Entity over (0-indexed) — conversion handled internally
-        """
         if not game_events_data or "subGamesForMainGame" not in game_events_data:
             return None
 
@@ -267,7 +246,6 @@ class MelbetEngine:
                         continue
 
                     if player_id:
-                        # strict: event must carry the same playerId
                         ev_pid = event.get("playerId", 0)
                         try:
                             if not ev_pid or int(ev_pid) != int(player_id):
@@ -283,7 +261,6 @@ class MelbetEngine:
                         if not self._over_matches(params_set, over_num):
                             continue
 
-                    # ✅ MATCH
                     self._remember_type(bet_type, ev_type)
                     return {
                         "game_id": game_id,
@@ -306,7 +283,6 @@ class MelbetEngine:
         return None
 
     def discover_types(self, game_events_data):
-        """Dump all unique (subgame, type) → example params."""
         seen = {}
         if not game_events_data or "subGamesForMainGame" not in game_events_data:
             return seen
@@ -326,18 +302,16 @@ class MelbetEngine:
                         }
         return seen
 
-    # ---------- place bet ----------
+    # ---------- place bet (🚀 OPTIMIZED) ----------
     async def place_bet(self, game_id, bet_type, coef, param, stake=None,
                         player_id=0, match_id=None):
-        """match_id: bet_guard-এর ম্যাচ-প্রতি সীমা গোনার জন্য (workers পাঠায়)।"""
         if stake is None:
-            stake = BET_STAKE  # .env-এর BET_STAKE (default 15)
+            stake = BET_STAKE
         uid = await self.get_user_id()
         if uid == 0:
             print("❌ User ID পাওয়া যায়নি! লগইন চেক করুন।")
             return False
 
-        # সীমা / kill-switch / odds যাচাই — await-এর আগেই কোটা কাটা হয়
         ok, reason = guard.reserve(match_id, stake, coef)
         if not ok:
             print(f"🛑 বেট আটকানো হয়েছে: {reason}")
@@ -363,18 +337,15 @@ class MelbetEngine:
         }
         """
 
-        # "failed" = সার্ভার স্পষ্ট বলেছে বেট হয়নি → কোটা ফেরত।
-        # অনিশ্চিত অবস্থায় (exception / কনফার্ম হয়নি) কোটা ধরে রাখা হয়,
-        # কারণ বেট আসলে চলে গিয়ে থাকতে পারে।
         outcome = "unknown"
         try:
-            # Retry ONLY the betGUID confirmation step. Any other response is a
-            # final failure, so the same bet is never re-sent blindly.
-            for _ in range(3):
+            # 🚀 150ms sleep × 4 attempts (আগে 300ms × 3)
+            for _ in range(self.BET_RETRY_COUNT):
                 try:
                     res = await self.page.evaluate(js_fetch, {"url": api_url, "payload": payload})
                 except Exception as e:
                     print(f"❌ Bet eval failed: {e}")
+                    outcome = "failed"   # ✅ FIX: guard.release হবে
                     return False
 
                 res = res if isinstance(res, dict) else {}
@@ -387,7 +358,7 @@ class MelbetEngine:
                         return True
                     if value.get("betGUID"):
                         payload["betGUID"] = value["betGUID"]
-                        await asyncio.sleep(0.3)
+                        await asyncio.sleep(self.BET_RETRY_SLEEP)
                         continue
                 outcome = "failed"
                 print(f"❌ বেট ফেইল: status={res.get('status')} ErrorCode={data.get('ErrorCode')}")
