@@ -221,17 +221,18 @@ class ConnectionManager:
         if ws in self.active_connections:
             self.active_connections.remove(ws)
 
-async def broadcast(self, message: dict):
-    if not self.active_connections:
-        return
-    results = await asyncio.gather(
-        *(c.send_json(message) for c in list(self.active_connections)),
-        return_exceptions=True,
-    )
-    dead = [c for c, r in zip(list(self.active_connections), results)
-            if isinstance(r, Exception)]
-    for c in dead:
-        self.disconnect(c)
+    async def broadcast(self, message: dict):
+        if not self.active_connections:
+            return
+        results = await asyncio.gather(
+            *(c.send_json(message) for c in list(self.active_connections)),
+            return_exceptions=True,
+        )
+        dead = [c for c, r in zip(list(self.active_connections), results)
+                if isinstance(r, Exception)]
+        for c in dead:
+            self.disconnect(c)
+
 
 manager = ConnectionManager()
 
