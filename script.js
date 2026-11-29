@@ -1,1034 +1,1746 @@
-"use strict";
+/* ========= CONFIG & STATE ========= */
+const SERVED = location.protocol === "http:" || location.protocol === "https:";
+const _urlParams = new URLSearchParams(location.search || "");
+const WS_TOKEN = _urlParams.get("token") || "";
+const OVERS_OVERRIDE = Number(_urlParams.get("overs")) || 0;
 
-const API_BASE = location.origin;
-const WS_URL = (location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws";
-const REDUCE = !!(window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches);
+const API_BASE = SERVED ? location.origin : "http://127.0.0.1:5000";
+const WS_URL = (SERVED
+  ? (location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws"
+  : "ws://127.0.0.1:5000/ws") + (WS_TOKEN ? `?token=${encodeURIComponent(WS_TOKEN)}` : "");
 
-/* ---------- tiny helpers (DOM refs are cached once) ---------- */
-const _el = Object.create(null);
-const $ = id => _el[id] || (_el[id] = document.getElementById(id));
-const on = (id, ev, fn) => { const e = $(id); if (e) e.addEventListener(ev, fn); };
-const val = (id, v) => { const e = $(id); if (e) e.value = v; };
-const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({
-  "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;",
-}[c]));
-const store = {
-  get(k) { try { return localStorage.getItem(k); } catch { return null; } },
-  set(k, v) { try { localStorage.setItem(k, v); } catch { /* ignore */ } },
+const TELEGRAM_ID = "@abc_trc123";
+const MAX_LOG = 200;
+const MAX_MS = 1000;
+const RECONNECT_MS = 3000;
+const RECONNECT_JITTER = 0.6;
+const SETTINGS_KEY = "cricketPanelSettings";
+const FALLBACK_QUIET_MS = 8000;
+const FIXTURE_POLL_MS = 15000;
+const BASELINE_RETRY_MS = 3000;
+const BASELINE_MAX_TRIES = 5;
+const WICKET_HOLD_MS = 700;
+const FETCH_TIMEOUT_MS = 10000;
+const PING_INTERVAL_MS = 30000;
+const MAX_CACHED_MATCHES = 100;
+
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+
+const EL = {
+  score: $("score"), overTxt: $("overTxt"), team: $("team"),
+  status: $("status"), ball: $("ball"),
+  overNo: $("overNo"), overDots: $("overDots"),
+  lgR: $("lgR"), lgB: $("lgB"),
+  fixture: $("fixture"), terminal: $("terminal"),
+  barClick: $("barClick"), barClickTxt: $("barClickTxt"),
+  barOdds: $("barOdds"), barOddsTxt: $("barOddsTxt"),
 };
 
 const S = {
-  ws: null,
-  detectedMelbetId: null,
-  selectedEntityId: null,
-  selectedFormat: null,
-  selectedFixture: null,
-  activeEntityId: null,
-  lockedMelbetId: null,
-  isLocked: false,
-  isVerified: false,
-  guardKilled: false,
-  mulling: { delivery: false, batsman: false, wicket: false },
-  workerLaunched: { delivery: false, batsman: false, wicket: false },
-  currentOver: null,
-  overDots: [],
-  lastEventAt: 0,
-  lags: [],
+  started: false, ws: null, ping: null, reconnect: null,
+  prevMs: null, label: "", matchKey: "", active: false, auto: false, idle: true,
+  fmt: "", cur: null, isFreeHitNext: false, unk: new Set(),
+  oversOverride: OVERS_OVERRIDE,
+  pendingKey: "", pendingLabel: "", pendingFmt: "",
 };
 
-/* ============================================================
-   Render engine — সব DOM লেখা এক frame-এ batch হয়, শুধু বদলালেই লেখে
-   ============================================================ */
-let P = {};          // pending UI changes (next frame)
-let _raf = 0;
-const V = {};        // last rendered text per key (diff cache)
-const LQ = [];       // pending terminal lines
-let _ballSeq = 0;
+let _evSeq = 0;
+let _baselineTimer = null;
+let _baselineAbort = null;
+let _refreshTimer = null;
+const _dec = new TextDecoder();
 
-function sched() {
-  if (_raf) return;
-  _raf = document.hidden ? setTimeout(flush, 0) : requestAnimationFrame(flush);
-}
-function put(obj) { Object.assign(P, obj); sched(); }
-
-function txt(id, key, v) {
-  if (v === undefined || V[key] === v) return;
-  const e = $(id);
-  if (e) { e.textContent = v; V[key] = v; }
-}
-
-function flush() {
-  _raf = 0;
-  const p = P; P = {};
-  txt("matchTeams", "teams", p.teams);
-  txt("score", "score", p.score);
-  txt("overTxt", "overTxt", p.overTxt);
-  txt("overNo", "overNo", p.overNo);
-  txt("status", "status", p.status);
-  if (p.ball) drawBall(p.ball.kind, p.ball.label);
-  if (p.dots) drawDots();
-  if (p.bars) {
-    if (p.bars.click != null) drawBar("barClick", "barClickTxt", p.bars.click);
-    if (p.bars.odds != null) drawBar("barOdds", "barOddsTxt", p.bars.odds);
-  }
-  if (p.lag) {
-    txt("lgR", "lgR", p.lag.r);
-    txt("lgB", "lgB", p.lag.b);
-  }
-  if (LQ.length) flushLog();
-}
-
-/* ---------- terminal (batched, scroll শুধু নিচে থাকলে follow করে) ---------- */
+/* ========= Logging ========= */
 function log(msg, err) {
-  LQ.push({ t: new Date().toLocaleTimeString(), msg, err: !!err });
-  sched();
+  const t = EL.terminal;
+  if (!t) return;
+  const li = document.createElement("li");
+  const time = new Date().toLocaleTimeString();
+  if (err) { li.className = "err"; li.textContent = `[${time}] ${msg}`; }
+  else li.innerHTML = `[${time}] ${msg}`;
+  const atBottom = t.scrollTop + t.clientHeight >= t.scrollHeight - 20;
+  t.appendChild(li);
+  while (t.children.length > MAX_LOG) t.firstChild.remove();
+  if (atBottom) t.scrollTop = t.scrollHeight;
 }
-function flushLog() {
-  const t = $("terminal");
-  if (!t) { LQ.length = 0; return; }
-  const stick = t.scrollHeight - t.scrollTop - t.clientHeight < 48;
-  const frag = document.createDocumentFragment();
-  for (const l of LQ.splice(0)) {
-    const li = document.createElement("li");
-    if (l.err) li.className = "err";
-    li.textContent = `[${l.t}] ${l.msg}`;
-    frag.appendChild(li);
+function matchLabel() { return S.label || "match"; }
+
+/* ========= Bars ========= */
+const BAR_MIN = 100, BAR_MAX = 5000;
+function setBar(id, ms) {
+  const el = id === "barClick" ? EL.barClick : EL.barOdds;
+  const t  = id === "barClick" ? EL.barClickTxt : EL.barOddsTxt;
+  if (!el) return;
+  const out = ms > BAR_MAX;
+  const h = 20 + (Math.min(BAR_MAX, Math.max(BAR_MIN, ms)) - BAR_MIN) / (BAR_MAX - BAR_MIN) * 20;
+  el.style.height = h + "px";
+  if (t) {
+    t.textContent = out ? "OUT TO LIMIT" : Math.round(ms) + "ms";
+    t.style.color = out ? "var(--red)" : "";
   }
-  t.appendChild(frag);
-  while (t.childElementCount > 300) t.firstElementChild.remove();
-  if (stick) t.scrollTop = t.scrollHeight;
 }
 
-async function postJson(path, body) {
+/* ========= Pie chart ========= */
+const GREY = "#555";
+let chart = null;
+function setPie(vals, cols) {
+  if (!chart) return;
+  try {
+    chart.data.datasets[0].data = vals;
+    chart.data.datasets[0].backgroundColor = cols;
+    chart.update("none");
+  } catch (e) {}
+}
+let _pieData = { r: 0, b: 0, dirty: false };
+let _pieRaf = 0;
+function pieOff() {
+  _pieData = { r: 0, b: 0, dirty: false };
+  if (_pieRaf) { cancelAnimationFrame(_pieRaf); _pieRaf = 0; }
+  setPie([1, 1], [GREY, GREY]);
+  if (EL.lgR) EL.lgR.textContent = "0ms";
+  if (EL.lgB) EL.lgB.textContent = "0ms";
+}
+function _pieRenderNow() {
+  _pieRaf = 0;
+  if (!_pieData.dirty || !chart) return;
+  if (document.visibilityState !== "visible") return;
+  _pieData.dirty = false;
+  const r = Math.min(Math.max(0, _pieData.r), MAX_MS) || 1;
+  const b = Math.min(Math.max(0, _pieData.b), MAX_MS) || 1;
+  setPie([r, b], ["#ff2a2a", "#17f0e0"]);
+}
+function _pieScheduleRaf() {
+  if (_pieRaf) return;
+  _pieRaf = requestAnimationFrame(_pieRenderNow);
+}
+function pieOnFast(r, b) {
+  _pieData.r = Math.max(0, r);
+  _pieData.b = Math.max(0, b);
+  _pieData.dirty = true;
+  if (EL.lgR) EL.lgR.textContent = Math.round(_pieData.r) + "ms";
+  if (EL.lgB) EL.lgB.textContent = Math.round(_pieData.b) + "ms";
+  _pieScheduleRaf();
+}
+
+/* ========= Rings ========= */
+const RINGS = [
+  {key:"0.5 over", label:"0.5 OVER", color:"#e5102a", n:5, hl:"background:#bdbdf0;color:#000"},
+  {key:"0.5 under", label:"0.5 UNDER", color:"#bdbdf0", n:3, hl:"background:#ff2a2a"},
+  {key:"wicket in fall", label:"WICKET", color:"#e5102a", n:3, hl:"background:#ff2a2a"},
+  {key:"2 run over", label:"2/3 OVER", color:"#e0962c", n:5, hl:"background:#17f0e0;color:#000"},
+  {key:"4 run over", label:"4/6 OVER", color:"#e020e0", n:3, hl:"background:#16f055;color:#000"},
+  {key:"batsman under", label:"BATSMAN", color:"#1ee0f5", n:3, hl:"background:#2a2af0"}
+];
+const RING_STATE = {};
+function initRings() {
+  const container = $("rings");
+  if (!container) return;
+  container.innerHTML = "";
+  RINGS.forEach(r => {
+    RING_STATE[r.key] = r.n;
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "ring";
+    b.dataset.key = r.key;
+    b.dataset.color = r.color;
+    b.innerHTML = `${r.label}<svg viewBox="0 0 110 110"><circle cx="55" cy="55" r="38" fill="none" stroke="${r.color}" stroke-width="16" stroke-dasharray="190 50" transform="rotate(-30 55 55)"/><text x="55" y="65" text-anchor="middle">${r.n}</text></svg>`;
+    b.onclick = () => clickAction(r);
+    container.appendChild(b);
+  });
+}
+function bumpRingByKey(key) {
+  if (RING_STATE[key] == null) return;
+  RING_STATE[key]++;
+  const ring = document.querySelector(`.ring[data-key="${key}"]`);
+  if (!ring) return;
+  const txt = ring.querySelector("text");
+  if (txt) txt.textContent = RING_STATE[key];
+  const color = ring.dataset.color || "#fff";
+  ring.style.boxShadow = `0 0 14px ${color}88`;
+  setTimeout(() => { ring.style.boxShadow = ""; }, 350);
+}
+function bumpRingLegacy(betType) {
+  const norm = String(betType || "").toLowerCase().trim();
+  const mapping = {
+    "0.5 over": "0.5 over", "0.5 under": "0.5 under",
+    "wicket": "wicket in fall", "wicket in fall": "wicket in fall",
+    "2/3 over": "2 run over", "2 run over": "2 run over",
+    "4/6 over": "4 run over", "4 run over": "4 run over",
+    "batsman": "batsman under", "batsman under": "batsman under",
+  };
+  bumpRingByKey(mapping[norm] || norm);
+}
+
+/* ========= Fetch helpers ========= */
+async function _fetchJson(url, opts) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
+  try {
+    const res = await fetch(url, { ...(opts || {}), signal: ctrl.signal });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.json();
+  } finally { clearTimeout(timer); }
+}
+async function postApi(path, body) {
+  const t0 = performance.now();
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
   try {
     const res = await fetch(`${API_BASE}${path}`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body || {}),
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(body),
+      signal: ctrl.signal,
     });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return performance.now() - t0;
+  } finally { clearTimeout(timer); }
+}
+async function postApiJson(path, body) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
+  try {
+    const res = await fetch(`${API_BASE}${path}`, {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(body || {}),
+      signal: ctrl.signal,
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return await res.json();
+  } finally { clearTimeout(timer); }
+}
+async function clickAction(r) {
+  try {
+    const ms = await postApi("/api/click", { action: r.key, telegram: TELEGRAM_ID, match: matchLabel() });
+    setBar("barClick", ms);
+    log(`clicked on <span class="hl" style="${r.hl}">${esc(r.key)}</span> on ${esc(matchLabel())}`);
   } catch (e) {
-    log(`# API Error: ${e.message}`, true);
-    return null;
+    log(`# ERROR click "${esc(r.key)}" failed: ${esc(e.message)}`, true);
   }
 }
 
-/* ---------- Ball ---------- */
-const BALL_KINDS = new Set(["four", "six", "wicket", "dot", "run", "noball", "wide", "overdone", "freehit", "idle", "msg", "raw"]);
+/* ========= Fixtures ========= */
+let _warnedEmpty = false;
+let _lastFixtureKeys = "";
+const PUSHED_MATCHES = {};   // match_id → normalized fixture shape (from push)
 
-function setBall(kind, value) {
-  put({ ball: { kind: BALL_KINDS.has(kind) ? kind : "run", label: String(value ?? ""), seq: ++_ballSeq } });
+function normStatus(s) {
+  s = String(s || "").toLowerCase().trim();
+  if (["3", "live", "started", "in progress", "inprogress"].includes(s)) return "started";
+  if (["2", "completed", "finished", "result"].includes(s)) return "completed";
+  if (["4", "cancelled", "canceled", "abandoned", "no result"].includes(s)) return "cancelled";
+  return "not_started";
 }
 
-function drawBall(kind, label) {
-  const el = $("ball");
-  if (!el) return;
-  const cls = "ball " + kind;
-  if (el.className !== cls) el.className = cls;
-  const sp = el.firstElementChild;
-  if (sp && sp.tagName === "SPAN") {
-    if (sp.textContent !== label) sp.textContent = label;
-  } else {
-    el.textContent = label;
-  }
-  if (!REDUCE && kind !== "idle" && el.animate) {
-    el.animate(
-      [{ transform: "scale(1.07)" }, { transform: "scale(1)" }],
-      { duration: 160, easing: "ease-out" }
-    );
-  }
+function normalizeMatches(result) {
+  let arr = [];
+  if (result?.data?.matches) arr = result.data.matches;
+  else if (result?.matches) arr = result.matches;
+  else if (Array.isArray(result)) arr = result;
+  else if (result?.data && Array.isArray(result.data)) arr = result.data;
+  else if (result?.fixtures) arr = result.fixtures;
+  else if (result?.data?.fixtures) arr = result.data.fixtures;
+
+  return arr.map(m => ({
+    key: String(m.key || m.id || m.match_id || m.matchId || ""),
+    id: m.id || m.key || m.match_id || m.matchId || "",
+    title: m.title || m.name || m.teams?.title ||
+      ((m.teams?.a?.name || m.team_a || m.home || "Team A") + " vs " +
+       (m.teams?.b?.name || m.team_b || m.away || "Team B")),
+    format: String(m.format || m.type || m.match_format || m.format_str || "-").toUpperCase(),
+    status: normStatus(m.status),
+    start_at: m.start_at || m.start || m.startAt || m.timestamp_start || null,
+    teams: {
+      a: { name: m.teams?.a?.name || m.team_a || m.home || m.teama?.name || "" },
+      b: { name: m.teams?.b?.name || m.team_b || m.away || m.teamb?.name || "" }
+    }
+  }));
 }
 
-function classifyEventText(ev) {
-  const e = String(ev || "").trim().toLowerCase();
-  if (!e) return { kind: "idle", label: "-" };
-  if (/^(w|wicket|out|bowled|lbw|caught|stumped|run ?out)/.test(e)) return { kind: "wicket", label: "W" };
-  if (/^(nb|no ?ball)/.test(e)) return { kind: "noball", label: String(ev).toUpperCase() };
-  if (/^(wd|wide)/.test(e)) return { kind: "wide", label: String(ev).toUpperCase() };
-  if (/^6$|^six/.test(e)) return { kind: "six", label: "6" };
-  if (/^4$|^four/.test(e)) return { kind: "four", label: "4" };
-  if (/^0$|^dot/.test(e)) return { kind: "dot", label: "0" };
-  if (/^\d+$/.test(e)) return { kind: "run", label: String(parseInt(e, 10)) };
-  return { kind: "raw", label: String(ev).slice(0, 60) };
+function scheduleFixtureRefresh() {
+  if (_refreshTimer) return;
+  _refreshTimer = setTimeout(() => {
+    _refreshTimer = null;
+    loadFixtures(true);
+  }, 500);
 }
 
-/* ---------- Over dots (৬টা node একবারই বানানো, শুধু বদলালে update) ---------- */
-const DOT_NODES = [];
-const DOT_MAP = {
-  d: ["od d", "0"], f: ["od f", "4"], s: ["od s", "6"], w: ["od w", "W"],
-  x: ["od x", "!"], r: ["od", "•"], e: ["od e", "·"],
-};
-
-function drawDots() {
-  const c = $("overDots");
-  if (!c) return;
-  if (!DOT_NODES.length) {
-    for (let i = 0; i < 6; i++) {
-      const d = document.createElement("div");
-      d._k = "";
-      c.appendChild(d);
-      DOT_NODES.push(d);
+async function loadFixtures(quiet) {
+  const endpoints = ["/api/fixtures", "/api/matches"];
+  let result = null, lastErr = null, lastEp = "";
+  for (const ep of endpoints) {
+    try {
+      result = await _fetchJson(`${API_BASE}${ep}`);
+      lastEp = ep;
+      break;
+    } catch (err) {
+      lastErr = err;
+      lastEp = ep;
+      if (!String(err.message).includes("404")) break;
     }
   }
-  for (let i = 0; i < 6; i++) {
-    const k = S.overDots[i] || "e";
-    const n = DOT_NODES[i];
-    if (n._k !== k) {
-      const m = DOT_MAP[k] || DOT_MAP.e;
-      n.className = m[0];
-      n.textContent = m[1];
-      n._k = k;
+
+  let matches = [];
+  if (result) matches = normalizeMatches(result);
+
+  // Merge in pushed matches — safety net when REST fails but WS works
+  const knownKeys = new Set(matches.map(m => String(m.key || m.id || "")));
+  for (const p of Object.values(PUSHED_MATCHES)) {
+    const k = String(p.key);
+    if (!knownKeys.has(k)) {
+      matches.push(p);
+      knownKeys.add(k);
+    }
+  }
+
+  if (matches.length > 0) {
+    const keys = matches.map(m => String(m.key || m.id || "")).join(",");
+    if (keys !== _lastFixtureKeys) {
+      renderMatches(matches);
+      _lastFixtureKeys = keys;
+      if (!quiet) log(`✅ Loaded ${matches.length} matches into fixtures.`);
+    }
+    _warnedEmpty = false;
+    _evictMatchCaches(matches);
+  } else if (!_warnedEmpty) {
+    _warnedEmpty = true;
+    if (!result) {
+      log(`# ❌ No /api/fixtures or /api/matches (last: ${esc(String(lastErr?.message || "unknown"))}). Waiting for push...`, true);
+    } else {
+      log("# ⚠️ Backend returned 0 matches. Check backend exchange API calls.", true);
+    }
+    if (EL.fixture) {
+      EL.fixture.innerHTML = '<tr><td colspan="4" style="text-align:center;color:var(--red)">No matches yet — waiting for data...</td></tr>';
     }
   }
 }
 
-function updateOverDots(over, ball, kind) {
-  if (over == null) return;
-  if (S.currentOver !== over) {
-    S.currentOver = over;
-    S.overDots = [];
-  }
-  const idx = Math.max(0, Math.min(5, (ball || 1) - 1));
-  S.overDots[idx] =
-    kind === "wicket" ? "w" :
-    kind === "six" ? "s" :
-    kind === "four" ? "f" :
-    kind === "dot" ? "d" :
-    (kind === "noball" || kind === "wide") ? "x" : "r";
-  put({ dots: true });
-}
-
-/* ---------- Bars / latency ---------- */
-function drawBar(barId, txtId, ms) {
-  const h = Math.min(90, Math.max(4, ms / 5));
-  const b = $(barId), t = $(txtId);
-  if (b) b.style.height = `${h}px`;
-  if (t) t.textContent = `${ms}ms`;
-}
-function updateOddsBar(lag) {
-  if (lag == null) return;
-  const bars = P.bars || (P.bars = {});
-  bars.odds = lag;
-  S.lags.push(lag);
-  if (S.lags.length > 20) S.lags.shift();
-  const avg = Math.round(S.lags.reduce((a, b) => a + b, 0) / S.lags.length);
-  put({ lag: { r: `${lag}ms`, b: `${avg}ms` } });
-}
-function updateClickBar(ms) {
-  if (ms == null) return;
-  const bars = P.bars || (P.bars = {});
-  bars.click = ms;
-  sched();
-}
-
-/* ---------- Entity status ---------- */
-function setEntityStatus(state, msgs) {
-  const el = $("entityStatus");
-  if (!el) return;
-  if (state === "connected") {
-    el.textContent = `● Connected${msgs ? ` (${msgs})` : ""}`;
-    el.style.color = "var(--green)";
-  } else if (state === "connecting") {
-    el.textContent = "◐ Connecting…";
-    el.style.color = "var(--yellow)";
-  } else {
-    el.textContent = `○ ${state || "Disconnected"}`;
-    el.style.color = "var(--yellow)";
-  }
-}
-
-/* ---------- Kill-switch (guard) UI ---------- */
-const killBtn = () => $("bKill") || $("bRestart");
-
-function setGuard(killed) {
-  S.guardKilled = !!killed;
-  const b = killBtn();
-  if (!b) return;
-  b.style.background = killed ? "var(--red)" : "";
-  b.style.borderColor = killed ? "var(--red)" : "";
-  b.style.color = killed ? "#fff" : "";
-  b.title = killed ? "Kill-switch ON — click to resume" : "Kill-switch: stop all bets";
-  b.innerHTML = killed ? '<i class="fa-solid fa-play"></i>' : '<i class="fa-solid fa-ban"></i>';
-}
-
-/* ---------- Lock / verified UI ---------- */
-function setLock(isOn) {
-  S.isLocked = isOn;
-  const b = $("lockBtn");
-  if (!b) return;
-  if (isOn) {
-    b.className = "lock-btn locked";
-    b.innerHTML = '<i class="fa-solid fa-lock"></i> UNLOCK';
-  } else {
-    b.className = "lock-btn unlocked";
-    b.innerHTML = '<i class="fa-solid fa-lock-open"></i> LOCK';
-    setVerified(false);
-  }
-}
-
-function setVerified(isOn) {
-  S.isVerified = isOn;
-  const b = $("verifyBtn");
-  if (b) {
-    b.classList.toggle("verified", isOn);
-    b.textContent = isOn ? "VERIFIED ✓" : "VERIFY";
-  }
-  syncActive();
-}
-
-/* ACTIVE button + fixture row marker */
-function syncActive() {
-  const b = $("activeBtn");
-  if (b) b.classList.toggle("on", !!(S.isVerified && S.activeEntityId));
-  fxMarkActive();
-}
-
-/* ---------- Reset UI ---------- */
-function resetUiState(msg) {
-  setLock(false);
-  setVerified(false);
-  S.lockedMelbetId = null;
-  S.detectedMelbetId = null;
-  S.activeEntityId = null;
-  S.selectedEntityId = null;
-  S.selectedFormat = null;
-  S.selectedFixture = null;
-  S.mulling = { delivery: false, batsman: false, wicket: false };
-  val("matchKey", "");
-  val("entityKey", "");
-  val("type", "");
-  val("matchUrl", "");
-  S.currentOver = null;
-  S.overDots = [];
-  put({
-    status: msg || "Waiting for data...",
-    teams: "-- vs --",
-    score: "0 - 0",
-    overTxt: "0.0 OVER",
-    overNo: "-- OVER",
-    dots: true,
+function _evictMatchCaches(matches) {
+  const keep = new Set(matches.map(m => String(m.key || m.id || "")));
+  keep.add(S.matchKey);
+  keep.add(S.pendingKey);
+  [MS, TEAMS, STATUS, START].forEach(store => {
+    Object.keys(store).forEach(k => { if (!keep.has(k)) delete store[k]; });
   });
-  setBall("idle", "-");
-  document.querySelectorAll("input.radio-look[data-kind]").forEach(cb => {
-    cb.checked = false;
-    const t = $(cb.dataset.target);
-    if (t) t.hidden = true;
+  if (Object.keys(MS).length > MAX_CACHED_MATCHES) {
+    Object.keys(MS).forEach(k => { if (k !== S.matchKey && k !== S.pendingKey) delete MS[k]; });
+  }
+}
+
+function renderMatches(matches) {
+  const tbody = EL.fixture;
+  if (!tbody) return;
+  const order = { started: 0, not_started: 1, completed: 2, cancelled: 3 };
+  matches = [...matches].sort((a, b) => (order[a.status] ?? 9) - (order[b.status] ?? 9));
+  const scrollTop = tbody.parentElement ? tbody.parentElement.scrollTop : 0;
+  let html = "";
+  matches.forEach(m => {
+    const matchId = String(m.key || m.id || "N/A");
+    TEAMS[matchId] = { a: m.teams?.a?.name, b: m.teams?.b?.name };
+    const title = m.title;
+    const format = String(m.format || "-").toUpperCase();
+    const status = String(m.status || "not_started").toLowerCase();
+    STATUS[matchId] = status;
+    if (m.start_at) START[matchId] = m.start_at;
+    const [stTxt, stCol] = statusView(status);
+    const isActive = S.matchKey === matchId || S.pendingKey === matchId;
+    const rowStyle = isActive ? "cursor:pointer;background:rgba(23,240,224,.08)" : "cursor:pointer";
+    html += `<tr style="${rowStyle}" data-key="${esc(matchId)}" data-title="${esc(title)}" data-type="${esc(format)}" data-status="${esc(status)}">
+      <td><code>${esc(matchId)}</code></td>
+      <td><strong>${esc(title)}</strong></td>
+      <td>${esc(format)}</td>
+      <td><span style="color:${stCol}">${esc(stTxt)}</span></td>
+    </tr>`;
   });
-  document.querySelectorAll(".mulling-btn").forEach(b => b.classList.remove("on"));
-  fxMarkSelected();
-  syncActive();
+  tbody.innerHTML = html;
+  if (tbody.parentElement) tbody.parentElement.scrollTop = scrollTop;
+  tbody.querySelectorAll("tr").forEach(tr =>
+    tr.addEventListener("click", () => selectMatch(tr.dataset.key, tr.dataset.title, tr.dataset.type))
+  );
 }
 
-/* ---------- Ball event from entity ---------- */
-function handleEntityBallEvent(m, isSnapshot = false) {
-  const p = classifyEventText(m.event);
-  const upd = {
-    ball: { kind: BALL_KINDS.has(p.kind) ? p.kind : "run", label: p.label, seq: ++_ballSeq },
-    status: isSnapshot ? "Preview • last known" : "Entity Push • Live",
-  };
-  if (!isSnapshot) {
-    const now = Date.now();
-    if (S.lastEventAt) updateClickBar(Math.min(300, now - S.lastEventAt));
-    S.lastEventAt = now;
-  }
-  if (m.over_number != null) {
-    upd.overTxt = `${m.over_number}.${m.ball_number || 0} OVER`;
-    upd.overNo = `OVER ${m.over_number}`;
-  }
-  if (m.score) upd.score = m.score;
-  if (m.teams) upd.teams = m.teams;
-  put(upd);
-  updateOverDots(m.over_number, m.ball_number, p.kind);
-  if (m.lag_ms != null) updateOddsBar(m.lag_ms);
-  if (!isSnapshot) {
-    log(`[Ball] ${m.over_number ?? "?"}.${m.ball_number ?? "?"} ${m.event || "-"} ${m.lag_ms != null ? `(lag=${m.lag_ms}ms)` : ""}`);
-    if (m.entity_match_id) fxMarkLive(m.entity_match_id);
-  }
-}
-
-/* ফিক্সচার প্রিভিউ করলে ভিউপোর্ট রিসেট করে ওই ম্যাচের শেষ জানা অবস্থা দেখায় (বেট হয় না) */
-function applySnapshot(m) {
-  S.currentOver = null;
-  S.overDots = [];
-  put({
-    dots: true,
-    status: "Preview • waiting for data...",
-    teams: m.teams || "-- vs --",
-    score: m.score || "0 - 0",
-    overTxt: "0.0 OVER",
-    overNo: "-- OVER",
+function highlightFixtureRow(key) {
+  document.querySelectorAll("#fixture tr").forEach(tr => {
+    if (tr.dataset.key === key) tr.style.background = "rgba(23,240,224,.08)";
+    else if (tr.style.background && tr.style.background.includes("rgba(23,240,224")) tr.style.background = "";
   });
-  setBall("idle", "-");
-  if (m.event) {
-    handleEntityBallEvent({
-      ...m.event,
-      teams: m.teams || m.event.teams,
-      score: m.score || m.event.score,
-    }, true);
-  }
 }
 
-function setMulling(kind, onFlag) {
-  S.mulling[kind] = onFlag;
-  const cb = document.querySelector(`input.radio-look[data-kind="${kind}"]`);
-  if (cb) {
-    cb.checked = onFlag;
-    const t = $(cb.dataset.target);
-    if (t) t.hidden = !onFlag;
-  }
-  document.querySelectorAll(`.mulling-btn[data-kind="${kind}"]`).forEach(b => b.classList.toggle("on", onFlag));
+/* ========= Viewport blank state ========= */
+function blankViewport() {
+  if (EL.score) EL.score.textContent = "--";
+  if (EL.overTxt) EL.overTxt.textContent = "-- OVER";
+  if (EL.team) EL.team.textContent = "--";
+  if ($("matchTeams")) $("matchTeams").textContent = "-- vs --";
+  if (EL.status) EL.status.textContent = "Click ACTIVE to load";
+  if (EL.overNo) EL.overNo.textContent = "-- OVER";
+  if (EL.overDots) { EL.overDots.dataset.h = ""; EL.overDots.innerHTML = ""; }
+  paintBall({ text: "--", kind: "msg" });
 }
 
-/* ============================================================
-   WebSocket — দ্রুত reconnect (0.5s → 4s), tab ফিরলেই সাথে সাথে
-   ============================================================ */
-let _wsDelay = 500;
-let _wsTimer = 0;
+/* ========= Match selection / activation ========= */
+function selectMatch(key, title, type) {
+  S.pendingKey = key;
+  S.pendingLabel = title;
+  S.pendingFmt = type || "";
+  if ($("matchKey")) $("matchKey").value = key;
+  if ($("type")) $("type").value = type || "";
+  if (S.matchKey === key && S.active) {
+    log(`Selected: ${esc(title)} (already active)`);
+    highlightFixtureRow(key);
+    return;
+  }
+  S.matchKey = "";
+  S.label = "";
+  S.fmt = "";
+  S.active = false;
+  setActive(false);
+  sendWatch();
+  resetBall();
+  blankViewport();
+  log(`Selected: ${esc(title)} — click ACTIVE to load`);
+  highlightFixtureRow(key);
+}
 
-function onWsMessage(ev) {
+function activateMatch() {
+  if (!S.pendingKey) {
+    log("# Select a match from Fixture first", true);
+    return;
+  }
+  if (S.active && S.matchKey === S.pendingKey) {
+    log("# Already active for this match");
+    return;
+  }
+  S.matchKey = S.pendingKey;
+  S.label = S.pendingLabel;
+  S.fmt = S.pendingFmt;
+  const st = ms(S.matchKey);
+  st.dots = []; st.dotsOver = null; st.order = null; st.seen.clear();
+  st.objTs = 0; st.lastCommId = null; st.evAt = 0;
+  st.has = false; st.runs = 0; st.wk = 0; st.ov = "0.0"; st.bat = null;
+  st.result = ""; st.toss = ""; st.brk = ""; st.sum = [];
+  st.day = null; st.session = null; st.dayLine = ""; st.rawState = ""; st.maxOv = 0;
+  st.inn = null; st.batName = "";
+  if (st._dismissTimer) { clearTimeout(st._dismissTimer); st._dismissTimer = null; }
+  S.isFreeHitNext = false;
+  if ($("matchTeams")) $("matchTeams").textContent = S.label;
+  resetBall();
+  startAll();
+  setActive(true);
+  resetViewport();
+  showStatus(S.matchKey);
+  sendWatch();
+  renderLive(S.matchKey);
+  postApiJson("/api/preview", { entity_match_id: S.matchKey }).catch(() => {});
+  fetchBaseline(S.matchKey, 0);
+  log(`✅ Activated: ${esc(S.label)}`);
+}
+
+/* ========= WebSocket ========= */
+function sendWatch() {
+  if (S.ws && S.ws.readyState === WebSocket.OPEN) S.ws.send("watch:" + (S.matchKey || ""));
+}
+
+function _handleRawMessage(raw) {
+  if (raw === "pong") return;
   let m;
-  try { m = JSON.parse(ev.data); } catch { return; }
-  switch (m.type) {
-    case "entity_ball_event":           // hot path — সবার আগে
-      handleEntityBallEvent(m);
-      break;
+  try { m = JSON.parse(raw); }
+  catch { log("# Data parse error", true); return; }
 
-    case "match_update": {
-      const u = {};
-      if (m.teams) u.teams = m.teams;
-      if (m.score) u.score = m.score;
-      if (m.over) u.overTxt = `${m.over} OVER`;
-      if (m.overNo) u.overNo = m.overNo;
-      if (m.status) u.status = m.status;
-      put(u);
-      if (m.ball) setBall(m.ballKind || "run", m.ball);
-      if (m.entity_match_id && m.score) fxMarkLive(m.entity_match_id);
+  if (m.t === "reset") {
+    log(`# reset ${esc(String(m.from || ""))} -> ${esc(String(m.to || ""))}`);
+    return;
+  }
+  if (m.t) {
+    if (S.matchKey && m.id && String(m.id) !== S.matchKey) return;
+    let delay = 10;
+    if (m._server_ts) delay = Math.max(1, Math.round(Date.now() - m._server_ts));
+    updateViewport(m);
+    setBar("barOdds", delay);
+    if (typeof m._lag_ms === "number") pieOnFast(m._lag_ms, delay);
+    return;
+  }
+  if (m.type) {
+    handleLegacyMessage(m);
+    return;
+  }
+}
+
+/* ========= Legacy / backend-native message routing ========= */
+const SCOPED_TYPES = new Set(["entity_ball_event", "match_update", "entity_snapshot", "entity_match_info", "match_info"]);
+
+function applyBat(st, m) {
+  if (m.bat_side) st.bat = m.bat_side;
+  if (m.bat_team) st.batName = String(m.bat_team);
+}
+
+function handleLegacyMessage(m) {
+  // অন্য ম্যাচের ডেটা viewport-এ ঢুকতে দেওয়া হবে না
+  if (SCOPED_TYPES.has(m.type) && m.type !== "match_info") {
+    const id = String(m.entity_match_id || "");
+    if (!S.matchKey) return;
+    if (id && id !== S.matchKey) return;
+  }
+  switch (m.type) {
+
+    /* ═══ Full match-info from Entity push ═══ */
+    case "match_info": {
+      const payload = m.response || m.data || m;
+      const hasInfo = !!(payload.match_info && Object.keys(payload.match_info).length);
+      const info = hasInfo ? payload.match_info : {};
+      const live = payload.live || m.live;
+      const matchId = String(payload.match_id || info.match_id || m.match_id || "");
+
+      if (matchId && hasInfo) {
+        const statMap = { 1: "not_started", 2: "completed", 3: "started" };
+        const stStr = String(info.status_str || "").toLowerCase();
+        const status = statMap[info.status] || (stStr.includes("live") ? "started" : "not_started");
+
+        // Update caches
+        TEAMS[matchId] = {
+          a: info.teama?.name || TEAMS[matchId]?.a,
+          b: info.teamb?.name || TEAMS[matchId]?.b,
+        };
+        STATUS[matchId] = status;
+        if (info.timestamp_start) START[matchId] = info.timestamp_start;
+
+        // Register for fixture table
+        PUSHED_MATCHES[matchId] = {
+          key: matchId,
+          id: matchId,
+          title: info.title || `${info.teama?.name || ""} vs ${info.teamb?.name || ""}`,
+          format: (info.format_str || "").toUpperCase(),
+          status,
+          start_at: info.timestamp_start,
+          teams: {
+            a: { name: info.teama?.name || "" },
+            b: { name: info.teamb?.name || "" },
+          },
+        };
+
+        // If this match isn't in the fixture table yet, refresh it
+        const inTable = document.querySelector(`#fixture tr[data-key="${matchId}"]`);
+        if (!inTable) scheduleFixtureRefresh();
+      }
+
+      // Viewport only for the active match
+      if (matchId && S.matchKey === matchId) {
+        const st = ms(matchId);
+
+        // Score from live.live_score
+        if (live?.live_score) {
+          st.runs = Number(live.live_score.runs) || 0;
+          st.wk = Number(live.live_score.wickets) || 0;
+          st.ov = String(live.live_score.overs ?? st.ov);
+          st.has = true;
+          if (live.batting_team_id && info.teama?.team_id != null)
+            st.bat = String(info.teama.team_id) === String(live.batting_team_id) ? "a" : "b";
+        } else if (hasInfo) {
+          for (const side of ["teamb", "teama"]) {
+            const sf = String(info[side]?.scores_full || info[side]?.scores || "");
+            const mm = /(\d+)\s*\/\s*(\d+)(?:\s*\(\s*([\d.]+))?/.exec(sf);
+            if (mm) {
+              st.runs = Number(mm[1]); st.wk = Number(mm[2]);
+              if (mm[3]) st.ov = mm[3];
+              st.bat = side === "teama" ? "a" : "b";
+              st.has = true;
+              break;
+            }
+          }
+        }
+        applyBat(st, m);
+        if (info?.result) st.result = String(info.result);
+        backfillOver(st, live);
+
+        showStatus(matchId);
+        renderLive(matchId);
+      }
       break;
     }
+
+    /* ═══ Ball event ═══ */
+    case "entity_ball_event": {
+      if (!S.matchKey) break;
+      if (m.entity_match_id && String(m.entity_match_id) !== S.matchKey) break;
+      const ev = String(m.event || "").trim();
+      if (!ev) break;
+      // over/ball: raw "3.4" (ক্রিকেট নোটেশন = legal ball সংখ্যা) থাকলে সেটাই আসল
+      let on = m.over_number, bn = m.ball_number;
+      const rm = /^(\d+)\.(\d+)$/.exec(String(m.raw_over ?? ""));
+      if (rm && Number(rm[2]) > 0 && Number(rm[2]) <= 6) { on = Number(rm[1]); bn = Number(rm[2]); }
+      const over = (on != null && bn != null) ? `${on}.${bn}` : null;
+      const st = ms(S.matchKey);
+      applyBat(st, m);
+      handleEvent(S.matchKey, {
+        ev, over,
+        ball: bn,
+        xball: m.xball,
+        innings: m.innings,
+        code: m.code,
+        batsman_out: m.batsman_out,
+        bowler: m.bowler,
+        striker: m.striker,
+      });
+      if (m.score) {
+        const sm = /(\d+)\s*[-/]\s*(\d+)/.exec(m.score);
+        if (sm) { st.runs = Number(sm[1]); st.wk = Number(sm[2]); st.has = true; }
+      }
+      const bk = classifyEvent(ev).kind;
+      if (over && bk !== "wide" && bk !== "noball") st.ov = fmtOvers(over);
+      renderLive(S.matchKey);
+      if (m.teams && $("matchTeams")) $("matchTeams").textContent = m.teams;
+      break;
+    }
+
+    /* ═══ Match update / snapshot ═══ */
+    case "match_update":
+    case "entity_snapshot": {
+      if (m.entity_match_id && S.matchKey && String(m.entity_match_id) !== S.matchKey) break;
+      if (m.teams && $("matchTeams")) $("matchTeams").textContent = m.teams;
+      if (!S.matchKey) break;
+      const st = ms(S.matchKey);
+      const sm = /(\d+)\s*[-/]\s*(\d+)/.exec(m.score || "");
+      if (sm) { st.runs = Number(sm[1]); st.wk = Number(sm[2]); st.has = true; }
+      if (m.over) st.ov = fmtOvers(m.over);
+      applyBat(st, m);
+      if (m.type === "entity_snapshot" && m.event) handleLegacyMessage(m.event);
+      renderLive(S.matchKey);
+      break;
+    }
+
+    case "entity_match_info":
+      if (m.teams && $("matchTeams")) $("matchTeams").textContent = m.teams;
+      break;
+
+    case "match_id_detected":
+      if (m.match_id && $("matchKey")) $("matchKey").value = m.match_id;
+      break;
+
+    case "entity_active_match":
+      if (m.match_id && $("entityKey")) $("entityKey").value = m.match_id;
+      if (m.melbet_match_id && $("matchKey")) $("matchKey").value = m.melbet_match_id;
+      break;
 
     case "entity_push_status":
       setEntityStatus(m.status, m.messages);
       break;
 
+    case "verified": {
+      const b = $("verifyBtn");
+      if (b) { b.classList.add("verified"); b.textContent = "✓"; }
+      break;
+    }
+    case "unlocked": {
+      const b = $("lockBtn");
+      if (b) {
+        b.classList.remove("locked"); b.classList.add("unlocked");
+        b.innerHTML = '<i class="fa-solid fa-lock-open"></i> LOCK';
+      }
+      break;
+    }
+    case "worker_error":
+      log(`# ⚠️ ${esc(m.worker || "")}: ${esc(m.message || "")}`, true);
+      break;
+    case "event_movement":
+      setBar("barClick", m.click || 0);
+      setBar("barOdds", m.odds || 0);
+      break;
+    case "latency_update":
+      if (typeof m.r === "number" && typeof m.b === "number") pieOnFast(m.r, m.b);
+      break;
+    case "bet_placed":
+      if (m.bet_type) {
+        bumpRingLegacy(m.bet_type);
+        log(`[BET PLACED] ${esc(m.bet_type)}`);
+      }
+      break;
     case "guard_status":
-      setGuard(m.killed);
+      if (m.killed) {
+        const b = $("bRestart");
+        if (b) { b.style.background = "var(--red)"; b.innerHTML = '<i class="fa-solid fa-play"></i>'; }
+      }
       break;
-
+    case "stake_update":
+      if (m.stake && $("stakeInput")) $("stakeInput").value = m.stake;
+      break;
     case "browser_status":
-      if (!m.main) {
-        S.isLocked = false;
-        S.lockedMelbetId = null;
-        S.detectedMelbetId = null;
-        S.activeEntityId = null;
-        val("matchKey", "");
-      } else if (m.match_key) {
-        S.detectedMelbetId = m.match_key;
-        val("matchKey", m.match_key);
-      }
-      if (m.locked) setLock(true);
-      if (m.verified) setVerified(true);
-      if (m.entity_key) {
-        S.activeEntityId = m.entity_key;
-        val("entityKey", m.entity_key);
-      }
-      S.workerLaunched.batsman = !!m.batsman;
-      S.workerLaunched.wicket = !!m.wicket;
-      syncActive();
+      if (m.match_key && $("matchKey")) $("matchKey").value = m.match_key;
+      if (m.entity_key && $("entityKey")) $("entityKey").value = m.entity_key;
       break;
-
     case "browser_closed":
       if (m.target === "main") {
-        resetUiState("Browser closed");
-        log("# ⚠️ Main browser closed — UI reset", true);
-      } else {
-        S.workerLaunched[m.target] = false;
-        S.mulling[m.target] = false;
-        log(`# ⚠️ ${m.target} browser closed`, true);
+        S.active = false;
+        if ($("matchKey")) $("matchKey").value = "";
+        if ($("verifyBtn")) { $("verifyBtn").classList.remove("verified"); $("verifyBtn").textContent = "VERIFY"; }
       }
       break;
+  }
+}
 
-    case "entity_active_match":
-      S.activeEntityId = m.match_id;
-      if (m.match_id) log(`# ✅ Active: entity=${m.match_id} melbet=${m.melbet_match_id}`);
-      syncActive();
-      break;
-
-    case "match_id_detected":
-      S.detectedMelbetId = m.match_id;
-      if (!S.isLocked) val("matchKey", m.match_id);
-      log(`# 🎯 Melbet match ${m.locked ? "(locked)" : "detected"}: ${m.match_id}`);
-      break;
-
-    case "verified":
-      setVerified(true);
-      log(`# ✅ Verified → melbet=${m.match_id} entity=${m.entity_match_id}`);
-      break;
-
-    case "unlocked":
-      setLock(false);
-      S.lockedMelbetId = null;
-      S.activeEntityId = null;
-      val("matchKey", S.detectedMelbetId || "");
-      syncActive();
-      break;
-
-    case "entity_match_info":
-      if (m.teams) put({ teams: m.teams });
-      break;
-
-    case "entity_snapshot":
-      applySnapshot(m);
-      break;
-
-    case "mulling_status":
-      setMulling(m.worker, !!m.enabled);
-      break;
-
-    case "worker_error":
-      log(`# ⚠️ ${m.worker} error: ${m.message}`, true);
-      break;
+function setEntityStatus(status, messages) {
+  const el = $("entityStatus");
+  if (!el) return;
+  const s = String(status || "").toLowerCase();
+  const suffix = messages != null ? ` (${messages})` : "";
+  if (s === "connected") {
+    el.textContent = `● Connected${suffix}`; el.style.color = "var(--green)";
+  } else if (s === "connecting") {
+    el.textContent = "◐ Connecting..."; el.style.color = "var(--yellow)";
+  } else if (s === "missing_token") {
+    el.textContent = "⚠ Missing token"; el.style.color = "var(--red)";
+  } else {
+    el.textContent = "○ Disconnected"; el.style.color = "var(--yellow)";
   }
 }
 
 function startLiveListener() {
-  if (S.ws && S.ws.readyState <= 1) return;   // CONNECTING / OPEN
-  clearTimeout(_wsTimer);
-  const ws = new WebSocket(WS_URL);
-  S.ws = ws;
-  ws.onopen = () => { _wsDelay = 500; log("# WebSocket connected"); };
-  ws.onmessage = onWsMessage;
-  ws.onclose = () => {
-    if (S.ws !== ws) return;
-    log(`# WebSocket disconnected, retrying in ${(_wsDelay / 1000).toFixed(1)}s...`, true);
-    setEntityStatus("disconnected");
-    _wsTimer = setTimeout(startLiveListener, _wsDelay);
-    _wsDelay = Math.min(_wsDelay * 2, 4000);
+  if (S.ws) { S.ws.onclose = null; try { S.ws.close(); } catch (e) {} }
+  clearInterval(S.ping);
+  clearTimeout(S.reconnect);
+  S.ws = new WebSocket(WS_URL);
+  S.ws.binaryType = "arraybuffer";
+  S.ws.onopen = () => {
+    log("# WebSocket connected.");
+    clearInterval(S.ping);
+    S.ping = setInterval(() => {
+      if (S.ws && S.ws.readyState === WebSocket.OPEN) S.ws.send("ping");
+    }, PING_INTERVAL_MS);
+    sendWatch();
   };
-  ws.onerror = () => {};
+  S.ws.onmessage = (event) => {
+    const d = event.data;
+    if (typeof d === "string") { _handleRawMessage(d); return; }
+    if (d instanceof ArrayBuffer) {
+      try { _handleRawMessage(_dec.decode(d)); }
+      catch { log("# binary decode error", true); }
+      return;
+    }
+    if (d instanceof Blob) {
+      d.text().then(_handleRawMessage).catch(() => log("# blob decode error", true));
+    }
+  };
+  S.ws.onerror = () => log("# WebSocket Error", true);
+  S.ws.onclose = () => {
+    clearInterval(S.ping);
+    log("# WebSocket Disconnected");
+    if (S.started) {
+      const jitter = RECONNECT_MS * (0.7 + Math.random() * RECONNECT_JITTER);
+      S.reconnect = setTimeout(startLiveListener, jitter);
+    }
+  };
 }
 
-document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && (!S.ws || S.ws.readyState > 1)) {
-    _wsDelay = 500;
-    startLiveListener();
+function stopLiveListener() {
+  clearInterval(S.ping);
+  clearTimeout(S.reconnect);
+  if (S.ws) {
+    S.ws.onclose = null;
+    try { S.ws.close(); } catch (e) {}
+    S.ws = null;
+    log("# Live Listener Stopped.");
   }
-});
+}
 
-/* ============================================================
-   Fixtures — Live / Upcoming / Finished tabs
-   ============================================================ */
-const FX_TABS = [
-  { id: "live", label: "Live", empty: "No live matches right now" },
-  { id: "upcoming", label: "Upcoming", empty: "No upcoming matches" },
-  { id: "finished", label: "Finished", empty: "No finished matches" },
+/* ========= Per-match state ========= */
+const TEAMS = {};
+const MS = {};
+function ms(key) {
+  return (MS[key] ||= {
+    runs: 0, wk: 0, ov: "0.0", bat: null,
+    seen: new Set(), has: false, lastBallAt: 0, evAt: 0, objTs: 0, lastCommId: null,
+    phase: "cold", cur: null, curOv: null, curBall: null,
+    timers: [], overNo: 0, dots: [], dotsOver: null, order: null,
+    toss: "", result: "", sum: [], brk: "",
+    day: null, session: null, dayLine: "", rawState: "", maxOv: 0,
+    _dismissTimer: null,
+  });
+}
+
+const BREAKS = [
+  { re: /innings break/, label: "INNINGS BREAK" },
+  { re: /lunch/,         label: "LUNCH BREAK" },
+  { re: /\btea\b/,       label: "TEA BREAK" },
+  { re: /dinner/,        label: "DINNER BREAK" },
+  { re: /drink/,         label: "DRINKS BREAK" },
+  { re: /stump/,         label: null },
+  { re: /time ?out|strategic/, label: "TIME OUT", skipTest: true },
+  { re: /\brain\b/,      label: "RAIN DELAY" },
+  { re: /bad ?light/,    label: "BAD LIGHT" },
+  { re: /delay|interrupt|suspend/, label: "PLAY DELAYED" }
 ];
-const FX_CACHE_KEY = "sp_fixtures_v1";
-const FX_TAB_KEY = "sp_fixture_tab";
+const isTest = () => /test|first[\s-]?class/i.test(S.fmt || "");
 
-const FX = {
-  map: new Map(),       // match_id -> fixture (with .cls)
-  tab: "live",
-  tabChosen: false,     // প্রথম load-এ auto-pick একবারই
-  inflight: false,
-  sig: "",              // last rendered rows signature (অপ্রয়োজনীয় re-render/flicker এড়াতে)
+function breakLabel(txt, st) {
+  for (const b of BREAKS) {
+    if (!b.re.test(txt)) continue;
+    if (b.skipTest && isTest()) continue;
+    return b.label ?? (st.day !== null ? `Day ${st.day}: Stumps` : "STUMPS");
+  }
+  return "";
+}
+
+function applyPlayState(m, key) {
+  const st = ms(key);
+  const dayN = Number(m.day);
+  if (dayN > 0) st.day = dayN;
+  const sesN = Number(m.session);
+  if (sesN > 0) st.session = sesN;
+  if (st.day !== null) st.dayLine = `Day ${st.day}${st.session === null ? "" : ` · Session ${st.session}`}`;
+  const sig = String(m.game || "");
+  if (!sig) return;
+  if (sig !== st.rawState) { st.rawState = sig; log(`# play state: ${esc(sig)}`); }
+  const brk = breakLabel(sig.toLowerCase().replace(/[_-]+/g, " "), st);
+  st.brk = (brk && Date.now() - st.lastBallAt < 10000) ? "" : brk;
+}
+
+function normOv(ov) {
+  const [o, b] = String(ov).split(".");
+  const oi = parseInt(o, 10) || 0, bi = parseInt(b, 10) || 0;
+  return bi >= 6 ? `${oi + 1}.0` : `${oi}.${bi}`;
+}
+const fmtOvers = ov => normOv(ov);
+const ovVal = ov => {
+  const [o, b] = String(ov).split(".");
+  return (parseInt(o, 10) || 0) * 6 + (parseInt(b, 10) || 0);
 };
 
-function fxClass(status) {
-  const s = String(status || "").toLowerCase();
-  if (/not\s*started|upcoming|scheduled|fixture|yet to|preview|delayed/.test(s)) return "upcoming";
-  if (/complete|finish|result|ended|abandon|cancel|no result|walkover|forfeit|closed|won|tied|draw/.test(s)) return "finished";
-  if (/live|progress|start|break|innings|stumps|lunch|tea|drinks|play|rain|interrupt/.test(s)) return "live";
-  return "upcoming";
+function showStatus(key) {
+  if (key !== S.matchKey) return;
+  const st = ms(key);
+  const el = EL.status;
+  if (el) {
+    const lines = [];
+    if (st.toss && (st.has || STATUS[key] === "not_started")) lines.push(`<div>${esc(st.toss)}</div>`);
+    if (STATUS[key] === "not_started" && START[key]) lines.push(`<div class="sub">Starts: ${esc(fmtStart(START[key]))}</div>`);
+    if (STATUS[key] === "completed") (st.sum || []).forEach(t => lines.push(`<div class="sub">${esc(t)}</div>`));
+    if (isTest() && st.dayLine && !st.result) lines.push(`<div class="sub">${esc(st.dayLine)}</div>`);
+    el.innerHTML = lines.join("");
+  }
+  renderBall(key);
 }
 
-function fxDate(d) {
-  const s = String(d || "").replace("T", " ").trim();
-  return s ? s.slice(0, 16) : "";
-}
-
-function fxIngest(list) {
-  FX.map = new Map();
-  for (const f of list || []) {
-    if (!f || !f.match_id) continue;
-    FX.map.set(String(f.match_id), { ...f, match_id: String(f.match_id), cls: fxClass(f.status) });
+function renderLive(key) {
+  const st = ms(key);
+  const teams = TEAMS[key] || {};
+  const aName = teams.a || "Team A";
+  const bName = teams.b || "Team B";
+  const status = STATUS[key] || "started";
+  if (EL.team) {
+    const batName = st.batName || (st.bat ? teams[st.bat] : "");
+    if (batName && status !== "not_started") EL.team.textContent = batName;
+    else if (status === "not_started") EL.team.textContent = `${aName} vs ${bName}`;
+    else EL.team.textContent = aName !== "Team A" ? `${aName} vs ${bName}` : "--";
+  }
+  if (EL.score) {
+    if (st.has) EL.score.textContent = `${st.runs}-${st.wk}`;
+    else if (status === "not_started") EL.score.textContent = "UPCOMING";
+    else if (status === "completed") EL.score.textContent = "FINISHED";
+    else EL.score.textContent = "--";
+  }
+  if (EL.overTxt) {
+    if (st.has || st.ov !== "0.0") EL.overTxt.textContent = `${st.ov} OVER`;
+    else EL.overTxt.textContent = "-- OVER";
   }
 }
 
-function fxList(tab) {
-  const arr = [];
-  for (const f of FX.map.values()) if (f.cls === tab) arr.push(f);
-  if (tab === "upcoming") arr.sort((a, b) => (a.date_start || "").localeCompare(b.date_start || "") || (a.title || "").localeCompare(b.title || ""));
-  else if (tab === "finished") arr.sort((a, b) => (b.date_start || "").localeCompare(a.date_start || "") || (a.title || "").localeCompare(b.title || ""));
-  else arr.sort((a, b) => (a.title || "").localeCompare(b.title || ""));
-  return arr;
-}
-
-function fxCounts() {
-  const c = { live: 0, upcoming: 0, finished: 0 };
-  for (const f of FX.map.values()) c[f.cls]++;
-  return c;
-}
-
-function fxBuildUi() {
-  const tag = $("activeBtn") && $("activeBtn").parentElement;
-  if (!tag || $("fxTabs")) return;
-  const wrap = document.createElement("div");
-  wrap.className = "fx-tabs";
-  wrap.id = "fxTabs";
-  let h = "";
-  for (const t of FX_TABS) {
-    h += `<button type="button" class="fx-tab" data-tab="${t.id}"><span class="fx-dot"></span>${t.label}<span class="n">0</span></button>`;
+/* ========= Ball box ========= */
+function paintBall(info) {
+  const el = EL.ball;
+  if (!el) return;
+  const k = info.idle ? "idle" : `${info.kind || ""}|${info.text}|${_evSeq}`;
+  if (el.dataset.k === k) return;
+  if (info.idle && el.dataset.k === "idle") return;
+  el.dataset.k = k;
+  S.cur = info;
+  el.style.animation = "none";
+  el.style.background = "";
+  el.style.color = "";
+  if (info.idle) {
+    el.className = "ball idle";
+    el.innerHTML = `<span>Ball<i>.</i><i>.</i><i>.</i><i>.</i></span>`;
+  } else {
+    el.className = `ball ${info.kind || "raw"}`;
+    el.innerHTML = `<span>${esc(info.text)}</span>`;
   }
-  h += `<span class="fx-meta" id="fxMeta"></span>`;
-  h += `<button type="button" class="fx-refresh" id="refreshFixtures" title="Refresh fixtures"><i class="fa-solid fa-rotate"></i></button>`;
-  wrap.innerHTML = h;
-  tag.insertBefore(wrap, $("activeBtn"));
+  void el.offsetHeight;
+  el.style.animation = "";
+}
 
-  wrap.addEventListener("click", e => {
-    const b = e.target.closest(".fx-tab");
-    if (b) fxSetTab(b.dataset.tab, true);
-  });
-  on("refreshFixtures", "click", loadFixtures);
+function maxOvers() {
+  if (S.oversOverride > 0) return S.oversOverride;
+  const mo = S.matchKey ? ms(S.matchKey).maxOv : 0;
+  if (mo > 0) return mo;
+  if (/T10/i.test(S.fmt)) return 10;
+  if (/T20/i.test(S.fmt)) return 20;
+  if (/ONE[\s_-]?DAY|ODI/i.test(S.fmt)) return 50;
+  return 0;
+}
+function inningsEnded(st, prov) {
+  const wk = prov ? prov.wk : st.wk;
+  const ov = prov ? prov.ov : st.ov;
+  if (wk >= 10) return true;
+  const mo = maxOvers();
+  return mo > 0 && ovVal(ov) >= mo * 6;
+}
+function breakApplies(st) {
+  if (isTest()) return st.order == null || st.order < 4;
+  return st.order == null || st.order === 1;
+}
 
-  const tb = $("fixture");
-  if (tb) {
-    tb.addEventListener("click", e => {
-      const tr = e.target.closest("tr[data-key]");
-      if (tr) fxSelect(tr.dataset.key);
-    });
+function ballView(key) {
+  const st = ms(key);
+  if (st.result) return { text: st.result, kind: "msg" };
+  if (st.brk) return { text: st.brk, kind: "brk" };
+  switch (st.phase) {
+    case "wait":    return { idle: true };
+    case "freehit": return { text: "FREE HIT", kind: "freehit" };
+    case "result":  if (st.cur) return st.cur; break;
+    case "over":    return { text: `${ordinal(st.overNo)} OVER COMPLETE`, kind: "overdone" };
+    case "inn":     return { text: "INNINGS BREAK", kind: "brk" };
+  }
+  if (STATUS[key] === "not_started" && !st.has) return { text: "UPCOMING", kind: "msg" };
+  if (STATUS[key] === "completed") return { text: "MATCH FINISHED", kind: "msg" };
+  if (!st.has && st.toss) return { text: st.toss, kind: "msg" };
+  return { text: "--", kind: "msg" };
+}
+
+function renderBall(key) {
+  if (!S.matchKey || key !== S.matchKey) return;
+  paintBall(ballView(key));
+  renderDots(key);
+}
+function setBallIdle() {
+  if (!S.matchKey) { paintBall({ text: "--", kind: "msg" }); renderDots(null); return; }
+  renderBall(S.matchKey);
+}
+function clearBallTimers(st) { (st.timers || []).forEach(clearTimeout); st.timers = []; }
+function resetBall() {
+  const st = S.matchKey ? ms(S.matchKey) : null;
+  if (st) {
+    clearBallTimers(st);
+    if (st._dismissTimer) { clearTimeout(st._dismissTimer); st._dismissTimer = null; }
+    st.phase = "cold"; st.cur = null; st.curOv = null; st.curBall = null;
+  }
+  setBallIdle();
+}
+
+/* ========= Over dots ========= */
+function dotEntry(info, legal) {
+  let t = info.chipText || info.text, c = "r";
+  switch (info.kind) {
+    case "wicket":  t = info.chipText || "W"; c = "w"; break;
+    case "six":     t = "6"; c = "s"; break;
+    case "four":    t = "4"; c = "f"; break;
+    case "noball":  t = "NB"; c = "x"; break;
+    case "wide":    t = "WD"; c = "x"; break;
+    case "dot":     t = "0"; c = "d"; break;
+    case "raw": if (String(info.text) === "0") { t = "0"; c = "d"; } break;
+  }
+  return { t, c, legal };
+}
+
+function makeDotId(ovIdx, ballNo, legal, codeOrKey, xballNo) {
+  if (legal) return `p${ovIdx}.${ballNo}`;
+  const xb = Number(xballNo);
+  if (!isNaN(xb) && xb > 0) return `p${ovIdx}.x${xb}`;
+  const key = String(codeOrKey || "").replace(/\s+/g, "_").slice(0, 24);
+  return `p${ovIdx}.${ballNo}_${key || Math.random().toString(36).slice(2, 10)}`;
+}
+
+function ordinal(n) {
+  const v = n % 100;
+  if (v >= 11 && v <= 13) return n + "th";
+  return n + (["th", "st", "nd", "rd"][n % 10] || "th");
+}
+function curOverNo(st) {
+  if (st.dotsOver != null) return Number(st.dotsOver) + 1;
+  return Math.floor(ovVal(st.ov) / 6) + 1;
+}
+function renderDots(key) {
+  const no = EL.overNo;
+  if (no) {
+    const t = key && isLiveKey(key) ? `${ordinal(curOverNo(ms(key)))} OVER` : "-- OVER";
+    if (no.textContent !== t) no.textContent = t;
+  }
+  const el = EL.overDots;
+  if (!el) return;
+  const dots = key && isLiveKey(key) ? ms(key).dots : [];
+  const legalCount = dots.filter(x => x.legal).length;
+  let h = dots.map(x => `<span class="od ${x.c}">${esc(x.t)}</span>`).join("");
+  for (let i = legalCount; i < 6; i++) h += `<span class="od e">&middot;</span>`;
+  if (el.dataset.h !== h) { el.dataset.h = h; el.innerHTML = h; }
+}
+
+/* ========= Parser ========= */
+const DISMISS_RE = /^(bowled|lbw|caught|c ?& ?b|caught behind|caught and bowled|run ?out|stumped?|hit ?wicket|retired|handled|obstruct|timed ?out|hit the ball twice)/i;
+
+function wicketChipText(e) {
+  const r = Number(e.run) || 0;
+  return r > 0 ? `W+${r}` : "W";
+}
+
+function resultFromEvent(low, ev) {
+  if (/^(dot|0)( ball)?[.!]*$/.test(low)) return { legal: true, info: { text: "0", kind: "dot" } };
+  const num = /^(\d+)(?:\s+(?:runs?))?[.!]*$/.exec(low);
+  if (num) {
+    const n = Number(num[1]);
+    if (n === 4) return { legal: true, info: { text: "4", kind: "four" } };
+    if (n === 6) return { legal: true, info: { text: "6", kind: "six" } };
+    return { legal: true, info: { text: String(n), kind: "run" } };
+  }
+  if (/^four/.test(low)) return { legal: true, info: { text: "4", kind: "four" } };
+  if (/^six/.test(low))  return { legal: true, info: { text: "6", kind: "six" } };
+  if (/^(wicket|out|w)[.!]*$/.test(low)) return { legal: true, info: { text: "W", kind: "wicket" } };
+  if (DISMISS_RE.test(low)) return { legal: true, info: { text: "W", kind: "wicket" } };
+  if (/^wide/.test(low)) return { legal: false, info: { text: "WD", kind: "wide" } };
+  if (/^no[\s_-]?ball|^nb\b/.test(low)) return { legal: false, info: { text: "NB", kind: "noball" } };
+  if (/^leg[\s_-]?bye/i.test(low)) {
+    const mm = /(\d+)/.exec(ev); const cnt = mm ? mm[1] : "1";
+    return { legal: true, info: { text: "legbye", kind: "raw", chipText: `${cnt}LB` } };
+  }
+  if (/^bye/i.test(low)) {
+    const mm = /(\d+)/.exec(ev); const cnt = mm ? mm[1] : "1";
+    return { legal: true, info: { text: "bye", kind: "raw", chipText: `${cnt}B` } };
+  }
+  return null;
+}
+
+function wicketLabel(t) {
+  const s = t ? String(t).replace(/[_-]+/g, " ").trim().toUpperCase() : "";
+  if (s === "RUNOUT") return "RUN OUT";
+  if (s === "HITWICKET") return "HIT WICKET";
+  if (s === "C & B" || s === "C AND B") return "CAUGHT & BOWLED";
+  return s;
+}
+
+function classifyEvent(ev) {
+  const low = ev.toLowerCase().trim();
+  if (/^ball\b/i.test(low) && /\b(chalu|start|chalo|shuru|shuro)\b/i.test(low)) return { idle: true };
+  if (/^confirm(ing)?\b|^checking\b/i.test(low)) return { text: "Confirming", kind: "raw" };
+  if (/^no[\s_-]?ball|^nb\b/.test(low)) return { text: "NB", kind: "noball" };
+  if (DISMISS_RE.test(low)) return { text: "W", kind: "wicket", sub: wicketLabel(ev) };
+  if (/^(wicket|out|w)[.!]*$/.test(low)) return { text: "W", kind: "wicket" };
+  if (/^four/.test(low) || /^4(?:\s+(?:runs?))?[.!]*$/.test(low)) return { text: "4", kind: "four" };
+  if (/^six/.test(low) || /^6(?:\s+(?:runs?))?[.!]*$/.test(low)) return { text: "6", kind: "six" };
+  if (/^(dot|0)( ball)?[.!]*$/.test(low)) return { text: "0", kind: "dot" };
+  if (/^wide/.test(low)) return { text: "WIDE", kind: "wide" };
+  if (/^leg[\s_-]?bye/i.test(low)) return { text: "legbye", kind: "raw" };
+  if (/^bye/i.test(low)) return { text: "bye", kind: "raw" };
+  const num = /^(\d+)(?:\s+(?:runs?))?[.!]*$/.exec(low);
+  if (num) return { text: num[1], kind: "raw" };
+  return { text: ev, kind: "raw" };
+}
+
+const OVER_DONE_DELAY_MS = 2000;
+const _T = v => v === true || v === 1 || v === "1" || v === "true";
+
+// ৬ legal ball হলে কিছুক্ষণ শেষ ball দেখিয়ে "N OVER COMPLETE" দেখায়
+function scheduleOverDone(key, st, ovIdx) {
+  clearBallTimers(st);
+  if (ovIdx == null || ovIdx !== st.dotsOver) return;
+  if (st.dots.filter(d => d.legal).length < 6) return;
+  st.timers.push(setTimeout(() => {
+    if (key !== S.matchKey) return;
+    if (st.dotsOver !== ovIdx || st.phase !== "result") return;
+    st.phase = "over";
+    st.overNo = ovIdx + 1;
+    renderBall(key);
+  }, OVER_DONE_DELAY_MS));
+}
+
+function infoFromEntityComm(c) {
+  if (c.event === "wicket" || _T(c.wicket)) return { text: "W", kind: "wicket" };
+  if (_T(c.noball)) return { text: "NB", kind: "noball" };
+  if (_T(c.wideball) || _T(c.wide)) return { text: "WD", kind: "wide" };
+  if (_T(c.six)) return { text: "6", kind: "six" };
+  if (_T(c.four)) return { text: "4", kind: "four" };
+  const by = Number(c.bye_run ?? c.bye) || 0;
+  const lb = Number(c.legbye_run ?? c.legbye) || 0;
+  if (by > 0) return { text: "bye", kind: "raw", chipText: `${by}B` };
+  if (lb > 0) return { text: "legbye", kind: "raw", chipText: `${lb}LB` };
+  const run = Number(c.run ?? c.runs ?? 0) || 0;
+  if (run === 0) return { text: "0", kind: "dot" };
+  return { text: String(run), kind: "raw" };
+}
+
+// মাঝ-over এ ACTIVE করলে (যেমন 12.3) চলতি over-এর আগের ball গুলো chip-এ বসায়
+function backfillOver(st, live) {
+  const lsOv = live?.live_score?.overs;
+  const list = Array.isArray(live?.commentaries) ? live.commentaries : [];
+  if (lsOv == null || !list.length) return false;
+  const [oS, bS] = String(lsOv).split(".");
+  const ovIdx = parseInt(oS, 10) || 0;
+  const legalNow = parseInt(bS, 10) || 0;
+  const have = st.dots.filter(d => d.legal).length;
+  if (legalNow > 0 && st.dotsOver === ovIdx && have >= legalNow) return false;
+  if (legalNow === 0 && st.dotsOver === ovIdx - 1 && have >= 6) return false;
+
+  const balls = list.filter(c => c && (c.event === "ball" || c.event === "wicket"));
+  if (!balls.length) return false;
+  const pos = c => Number(c.xball) || Number(c.ball) || 0;
+  balls.sort((a, b) => (Number(a.over) - Number(b.over)) || (pos(a) - pos(b)));
+  const newestOver = Number(balls[balls.length - 1].over);
+  const grp = balls.filter(c => Number(c.over) === newestOver);
+  const isLegal = c => !(_T(c.wideball) || _T(c.wide) || _T(c.noball));
+  const legalGrp = grp.filter(isLegal).length;
+
+  let targetOv = ovIdx;
+  let overDone = false;
+  if (legalNow === 0) {
+    if (legalGrp >= 6 && ovIdx > 0) { targetOv = ovIdx - 1; overDone = true; }
+    else { st.dots = []; st.dotsOver = ovIdx; return true; }
+  } else if (legalGrp > legalNow) {
+    return false;
+  }
+
+  const dots = [];
+  let legalSeen = 0, last = null;
+  for (const c of grp) {
+    const info = infoFromEntityComm(c);
+    const legal = !(info.kind === "wide" || info.kind === "noball");
+    if (legal) legalSeen++;
+    const ballNo = legal ? legalSeen : Math.max(legalSeen, 1);
+    dots.push({ id: makeDotId(targetOv, ballNo, legal, c.event_id, c.xball), ballNo, xball: c.xball, ...dotEntry(info, legal) });
+    last = info;
+  }
+  st.dots = dots;
+  st.dotsOver = targetOv;
+  const newest = grp[grp.length - 1];
+  if (newest.event_id !== st.lastCommId) { st.lastCommId = newest.event_id; _evSeq++; }
+  if (overDone) {
+    st.phase = "over"; st.overNo = targetOv + 1; st.cur = null;
+  } else if (last) {
+    st.phase = "result";
+    st.cur = { text: last.text, kind: last.kind };
+    st.curOv = targetOv; st.curBall = legalSeen;
+  }
+  return true;
+}
+
+function insertDot(st, entry) {
+  const idx = st.dots.findIndex(d => d.id === entry.id);
+  if (idx >= 0) { st.dots[idx] = entry; return; }
+  if (entry.legal && entry.ballNo != null) {
+    for (let i = 0; i < st.dots.length; i++) {
+      const d = st.dots[i];
+      if (d.legal && d.ballNo != null && d.ballNo > entry.ballNo) { st.dots.splice(i, 0, entry); return; }
+    }
+  }
+  st.dots.push(entry);
+}
+
+function addWicketToChip(st, rawOv, rawBall, code, xballNo) {
+  let ovIdx = null, ballNo = null;
+  if (rawOv != null && String(rawOv).includes(".")) {
+    const parts = String(rawOv).split(".");
+    ovIdx = parseInt(parts[0], 10);
+    ballNo = parseInt(parts[1], 10);
+  } else if (rawBall != null) {
+    if (st.dotsOver != null) ovIdx = st.dotsOver;
+    else if (rawOv != null && !isNaN(parseInt(rawOv, 10))) ovIdx = parseInt(rawOv, 10);
+    ballNo = parseInt(rawBall, 10);
+  }
+  if (isNaN(ovIdx) || isNaN(ballNo)) return;
+  if (st.dotsOver == null || ovIdx > st.dotsOver) { st.dots = []; st.dotsOver = ovIdx; }
+  if (ovIdx === st.dotsOver) {
+    const dotId = makeDotId(ovIdx, ballNo, true, code || "W", xballNo);
+    const entry = { id: dotId, ballNo, xball: xballNo, ...dotEntry({ text: "W", kind: "wicket" }, true) };
+    insertDot(st, entry);
   }
 }
 
-function fxRenderTabs() {
-  const wrap = $("fxTabs");
-  if (!wrap) return;
-  const c = fxCounts();
-  wrap.querySelectorAll(".fx-tab").forEach(b => {
-    const id = b.dataset.tab;
-    b.classList.toggle("on", id === FX.tab);
-    b.classList.toggle("has", c[id] > 0);
-    const n = b.querySelector(".n");
-    if (n && n.textContent !== String(c[id])) n.textContent = c[id];
-  });
-}
+/* ========= Ball event handler ========= */
+function handleEvent(key, e) {
+  if (!S.matchKey || key !== S.matchKey) return;
+  const st = ms(key);
+  const ev = String(e.ev || "").trim();
+  if (!ev) return;
+  if (e.innings != null && e.innings !== "") {
+    const inn = String(e.innings);
+    if (st.inn != null && st.inn !== inn) newInnings(st);
+    st.inn = inn;
+  }
+  const info = classifyEvent(ev);
 
-function fxRow(f) {
-  const sel = f.match_id === S.selectedEntityId ? " selected" : "";
-  const act = f.match_id === S.activeEntityId ? " active-row" : "";
-  const label = f.cls === "live" ? "LIVE" : String(f.status || (f.cls === "upcoming" ? "Upcoming" : "Completed")).toUpperCase();
-  const when = f.cls !== "live" ? fxDate(f.date_start) : "";
-  return `<tr data-key="${esc(f.match_id)}" class="${(sel + act).trim()}">` +
-    `<td><code>${esc(f.match_id)}</code></td>` +
-    `<td><strong>${esc(f.title)}</strong></td>` +
-    `<td>${esc(f.format || "—")}</td>` +
-    `<td><span class="st st-${f.cls}">${esc(label)}</span>${when ? `<span class="st-sub">${esc(when)}</span>` : ""}</td>` +
-    `</tr>`;
-}
-
-function fxRenderRows(animate) {
-  const tb = $("fixture");
-  if (!tb) return;
-  const list = fxList(FX.tab);
-  const sig = FX.tab + "|" + list.map(f => `${f.match_id}~${f.title}~${f.format}~${f.status}~${f.date_start}`).join("^");
-  if (sig === FX.sig) {          // ডেটা একই — শুধু selected/active চিহ্ন ঠিক করি
-    fxMarkSelected();
-    fxMarkActive();
+  if (info.idle) {
+    if (st._dismissTimer) { clearTimeout(st._dismissTimer); st._dismissTimer = null; }
+    st.phase = "wait"; st.cur = null; st.curOv = null; st.curBall = null; st.brk = "";
+    renderBall(key);
     return;
   }
-  FX.sig = sig;
-  let html;
-  if (!list.length) {
-    const t = FX_TABS.find(x => x.id === FX.tab);
-    html = `<tr class="fx-empty"><td colspan="4">${esc(t ? t.empty : "No fixtures")}</td></tr>`;
-  } else {
-    html = list.map(fxRow).join("");
-  }
-  tb.innerHTML = html;
-  if (animate && !REDUCE && tb.animate) {
-    tb.animate([{ opacity: 0.35 }, { opacity: 1 }], { duration: 160, easing: "ease-out" });
-  }
-}
 
-function fxRender(animate) {
-  fxRenderTabs();
-  fxRenderRows(animate);
-}
-
-function fxSetTab(id, userAction) {
-  if (!FX_TABS.some(t => t.id === id)) return;
-  FX.tab = id;
-  FX.tabChosen = true;
-  if (userAction) store.set(FX_TAB_KEY, id);
-  const c = $("fixture") && $("fixture").parentElement;
-  if (c) c.scrollTop = 0;
-  fxRender(true);
-}
-
-/* প্রথমবার: সেভ করা tab-এ ম্যাচ থাকলে সেটা, নইলে Live → Upcoming → Finished-এর প্রথম ফাঁকা-না-থাকা */
-function fxPickInitialTab() {
-  if (FX.tabChosen) return;
-  const c = fxCounts();
-  const saved = store.get(FX_TAB_KEY);
-  let pick = null;
-  if (saved && c[saved] > 0) pick = saved;
-  if (!pick) pick = ["live", "upcoming", "finished"].find(id => c[id] > 0) || saved || "live";
-  FX.tab = pick;
-  FX.tabChosen = true;
-}
-
-function fxMarkSelected() {
-  const tb = $("fixture");
-  if (!tb) return;
-  tb.querySelectorAll("tr.selected").forEach(r => r.classList.remove("selected"));
-  if (S.selectedEntityId) {
-    const tr = tb.querySelector(`tr[data-key="${CSS.escape(S.selectedEntityId)}"]`);
-    if (tr) tr.classList.add("selected");
-  }
-}
-
-function fxMarkActive() {
-  const tb = $("fixture");
-  if (!tb) return;
-  tb.querySelectorAll("tr.active-row").forEach(r => r.classList.remove("active-row"));
-  if (S.activeEntityId) {
-    const tr = tb.querySelector(`tr[data-key="${CSS.escape(String(S.activeEntityId))}"]`);
-    if (tr) tr.classList.add("active-row");
-  }
-}
-
-/* লাইভ ইভেন্ট এলে ফিক্সচার লোকালি Live ট্যাবে চলে আসে (REST পোল ছাড়াই) */
-function fxMarkLive(mid) {
-  const f = FX.map.get(String(mid));
-  if (!f || f.cls === "live") return;
-  f.status = "Live";
-  f.cls = "live";
-  fxRender(false);
-}
-
-function fxSelect(key) {
-  const f = FX.map.get(key);
-  if (!f) return;
-  S.selectedEntityId = f.match_id;
-  S.selectedFormat = f.format || "";
-  S.selectedFixture = { title: f.title || "", format: f.format || "", status: f.status || "" };
-  val("entityKey", f.match_id);
-  val("type", f.format || "");
-  fxMarkSelected();
-  log(`# Fixture selected: ${f.title} (entity=${f.match_id}, format=${f.format})`);
-
-  // optimistic — server snapshot আসার আগেই ভিউপোর্টে ম্যাচের নাম বসে যায়
-  S.currentOver = null;
-  S.overDots = [];
-  put({
-    teams: f.title || "-- vs --",
-    status: "Preview • waiting for data...",
-    score: "0 - 0",
-    overTxt: "0.0 OVER",
-    overNo: "-- OVER",
-    dots: true,
-  });
-  setBall("idle", "-");
-
-  // শুধু ভিউপোর্টে দেখানোর জন্য — এতে কোনো বেট হয় না
-  postJson("/api/preview", { entity_match_id: f.match_id });
-}
-
-function fxFocusActive() {
-  const key = String(S.activeEntityId || S.selectedEntityId || "");
-  const f = key && FX.map.get(key);
-  if (!f) return log("# No active/selected fixture", true);
-  if (FX.tab !== f.cls) fxSetTab(f.cls, true);
-  const tr = $("fixture") && $("fixture").querySelector(`tr[data-key="${CSS.escape(key)}"]`);
-  if (tr) tr.scrollIntoView({ block: "nearest", behavior: REDUCE ? "auto" : "smooth" });
-}
-
-function fxMeta(text) {
-  const m = $("fxMeta");
-  if (m && m.textContent !== text) m.textContent = text;
-}
-
-function fxLoadCache() {
-  const raw = store.get(FX_CACHE_KEY);
-  if (!raw) return false;
-  try {
-    const c = JSON.parse(raw);
-    if (!c || !Array.isArray(c.fixtures) || !c.fixtures.length) return false;
-    fxIngest(c.fixtures);
-    fxPickInitialTab();
-    fxRender(false);
-    fxMeta(`cached ${new Date(c.ts).toLocaleTimeString()}`);
-    return true;
-  } catch { return false; }
-}
-
-async function loadFixtures() {
-  if (FX.inflight) return;
-  FX.inflight = true;
-  const btn = $("refreshFixtures");
-  if (btn) btn.classList.add("spin");
-  const hadData = FX.map.size > 0;
-  if (!hadData) {
-    const tb = $("fixture");
-    if (tb) tb.innerHTML = `<tr class="fx-empty"><td colspan="4">Loading fixtures...</td></tr>`;
-    FX.sig = "";
-  } else {
-    fxMeta("updating…");
-  }
-
-  const ctl = new AbortController();
-  const to = setTimeout(() => ctl.abort(), 25000);
-  try {
-    const res = await fetch(`${API_BASE}/api/fixtures`, { signal: ctl.signal });
-    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || `HTTP ${res.status}`);
-    const data = await res.json();
-    const list = data.fixtures || [];
-    fxIngest(list);
-    fxPickInitialTab();
-    fxRender(!hadData);
-    const ts = Date.now();
-    store.set(FX_CACHE_KEY, JSON.stringify({ ts, fixtures: list }));
-    fxMeta(`updated ${new Date(ts).toLocaleTimeString()}`);
-  } catch (e) {
-    const msg = e.name === "AbortError" ? "timeout" : e.message;
-    if (!FX.map.size) {
-      const tb = $("fixture");
-      if (tb) tb.innerHTML = `<tr class="fx-empty fx-err"><td colspan="4">Failed: ${esc(msg)}</td></tr>`;
-      FX.sig = "";
-    } else {
-      fxMeta("offline • showing cached");
+  if (info.kind === "wicket") {
+    if (st.cur && st.cur.kind === "wicket" && info.sub) {
+      if (st._dismissTimer) { clearTimeout(st._dismissTimer); st._dismissTimer = null; }
+      _evSeq++;
+      st.cur = { text: info.sub, kind: "raw" };
+      renderBall(key);
+      return;
     }
-    log(`# Fixture load failed: ${msg}`, true);
-  } finally {
-    clearTimeout(to);
-    FX.inflight = false;
-    if (btn) btn.classList.remove("spin");
-  }
-}
-
-/* ============================================================
-   DOM ready
-   ============================================================ */
-window.addEventListener("DOMContentLoaded", () => {
-  fxBuildUi();
-  fxLoadCache();          // আগের ফিক্সচার সাথে সাথে দেখায়, তারপর fresh আনে
-  startLiveListener();
-  loadFixtures();
-  updateClickBar(0);
-  updateOddsBar(0);
-  S.lags = [];
-  setLock(false);
-
-  async function launchMain() {
-    const url = ($("site").value || "").trim();
-    if (!url) return log("# Website URL required", true);
-    log(`# Launching main browser: ${url}`);
-    const res = await postJson("/api/launch", { website_url: url });
-    if (res?.status === "success") {
-      log(`# ✅ ${res.message || "Browser opened"}`);
-    } else {
-      log(`# ❌ ${res?.message || "Launch failed"}`, true);
+    _evSeq++;
+    st.lastBallAt = Date.now();
+    st.evAt = Date.now();
+    st.brk = "";
+    const rawOv = e.over != null ? String(e.over) : "";
+    const ballRef = e.ball != null ? e.ball : e.xball;
+    addWicketToChip(st, rawOv, ballRef, e.code, e.xball);
+    st.phase = "result";
+    st.cur = { text: "W", kind: "wicket" };
+    const ovIdx = parseInt(rawOv, 10);
+    const ballNo = rawOv.includes(".")
+      ? parseInt(rawOv.split(".")[1], 10)
+      : (ballRef != null ? parseInt(ballRef, 10) : NaN);
+    st.curOv = !isNaN(ovIdx) ? ovIdx : null;
+    st.curBall = !isNaN(ballNo) ? ballNo : null;
+    if (e.batsman_out) log(`# out: <b>${esc(e.batsman_out)}</b>${e.bowler ? ` (b ${esc(e.bowler)})` : ""}`);
+    renderBall(key);
+    scheduleOverDone(key, st, st.curOv);
+    if (info.sub) {
+      if (st._dismissTimer) clearTimeout(st._dismissTimer);
+      const sub = info.sub;
+      st._dismissTimer = setTimeout(() => {
+        st._dismissTimer = null;
+        if (st.cur && st.cur.kind === "wicket") {
+          _evSeq++;
+          st.cur = { text: sub, kind: "raw" };
+          renderBall(key);
+        }
+      }, WICKET_HOLD_MS);
     }
+    return;
   }
-  on("submitSiteBtn", "click", launchMain);
-  on("bLaunch", "click", launchMain);
-  on("bAuto", "click", launchMain);
 
-  on("bStop", "click", async () => {
-    log("# Stop requested — disarming all workers…");
-    await postJson("/api/stop-all", {});
-    location.reload();
-  });
+  if (st._dismissTimer) { clearTimeout(st._dismissTimer); st._dismissTimer = null; }
+  _evSeq++;
+  st.lastBallAt = Date.now();
+  st.evAt = Date.now();
+  st.brk = "";
 
-  // Kill-switch: ON করলে কোনো বেট যাবে না; আবার চাপলে Resume (Mulling আবার চালু করতে হবে)
-  async function toggleKill() {
-    const res = await postJson(S.guardKilled ? "/api/guard/resume" : "/api/guard/kill", {});
-    if (res?.status === "success") {
-      log(`# ${res.message}`, !S.guardKilled);
-    } else {
-      log(`# ❌ ${res?.message || "Kill-switch request failed"}`, true);
-    }
+  const rawOv = e.over != null ? String(e.over) : "";
+  const ballRef = e.ball != null ? e.ball : e.xball;
+  const low = ev.toLowerCase();
+  const parsed = resultFromEvent(low, ev);
+  let ovIdx = parseInt(rawOv, 10);
+  let ballNo = rawOv.includes(".")
+    ? parseInt(rawOv.split(".")[1], 10)
+    : (ballRef != null ? parseInt(ballRef, 10) : NaN);
+  if (isNaN(ovIdx) && st.dotsOver != null) ovIdx = Number(st.dotsOver);
+  if (isNaN(ovIdx) && st.ov) ovIdx = Math.floor(ovVal(st.ov) / 6);
+  if (isNaN(ballNo)) {
+    const legalCount = st.dots.filter(x => x.legal).length;
+    ballNo = legalCount + (parsed && parsed.legal ? 1 : 0);
+    if (ballNo < 1) ballNo = 1;
   }
-  on("bKill", "click", toggleKill);
-  on("bRestart", "click", toggleKill);
 
-  on("bAdmin", "click", async () => {
-    try {
-      const r = await fetch(`${API_BASE}/api/status`);
-      const s = await r.json();
-      log(`# Status: main=${s.main_alive} locked=${s.locked_melbet_id || "-"} entity=${s.active_entity_match_id || "-"} armed=[${(s.armed_workers || []).join(",")}] kill=${s.kill_switch} push=${s.entity_push?.status} cache=${s.odds_cache_ready}`);
-    } catch (e) {
-      log(`# Status failed: ${e.message}`, true);
-    }
-  });
-
-  on("activeBtn", "click", fxFocusActive);
-
-  // Match URL পেস্ট করলে তা থেকে Melbet match key বের করে ফিল্ডে বসায় (Lock করার আগে পর্যন্ত)
-  let parseTimer = null;
-  on("matchUrl", "input", () => {
-    clearTimeout(parseTimer);
-    parseTimer = setTimeout(async () => {
-      if (S.isLocked) return;
-      const url = ($("matchUrl").value || "").trim();
-      if (!url) return;
-      const res = await postJson("/api/parse-match-url", { url });
-      if (res?.status === "success") {
-        val("matchKey", res.match_id);
-        log(`# Match URL থেকে ম্যাচ আইডি: ${res.match_id}`);
-      }
-    }, 400);
-  });
-
-  on("lockBtn", "click", async () => {
-    if (!S.isLocked) {
-      const mid = ($("matchKey").value || "").trim();
-      if (!mid) return log("# Open a match in browser first — no match ID detected", true);
-      const res = await postJson("/api/lock", { match_id: mid });
-      if (res?.status === "success") {
-        S.lockedMelbetId = res.match_id;
-        setLock(true);
-        log(`# 🔒 Locked: ${res.match_id}`);
+  if (parsed && !isNaN(ovIdx) && !isNaN(ballNo)) {
+    if (st.dotsOver == null || ovIdx > st.dotsOver) { st.dots = []; st.dotsOver = ovIdx; }
+    if (ovIdx === st.dotsOver) {
+      const dotId = makeDotId(ovIdx, ballNo, parsed.legal, e.code || ev, e.xball);
+      const existing = st.dots.findIndex(d => d.id === dotId);
+      const entry = { id: dotId, ballNo, xball: e.xball, ...dotEntry(parsed.info, parsed.legal) };
+      if (existing >= 0 && st.dots[existing].c === "w" && parsed.info.kind !== "wicket") {
+        log(`# wicket protected at ${esc(rawOv)}`);
       } else {
-        log(`# ❌ ${res?.message || "Lock failed"}`, true);
+        insertDot(st, entry);
       }
-    } else {
-      const res = await postJson("/api/unlock", {});
-      if (res?.status === "success") {
-        setLock(false);
-        S.activeEntityId = null;
-        syncActive();
-        log("# Match unlocked");
-      }
-    }
-  });
-
-  // server-এ আলাদা "reset verify/lock" নেই — unlock দুটোই রিসেট করে
-  async function resetViaUnlock(what) {
-    const res = await postJson("/api/unlock", {});
-    if (res?.status === "success") {
-      setLock(false);
-      S.activeEntityId = null;
-      syncActive();
-      log(`# ${what} reset → unlocked`);
-    } else {
-      log(`# ❌ ${what} reset failed`, true);
     }
   }
-  on("resetLockBtn", "click", () => resetViaUnlock("Lock"));
-  on("resetVerifyBtn", "click", () => resetViaUnlock("Verify"));
 
-  on("verifyBtn", "click", async () => {
-    if (S.isVerified) return;
-    const url = ($("matchUrl").value || "").trim();
-    if (!url) return log("# Match URL required", true);
-    if (!S.isLocked) return log("# Lock a match first", true);
-    if (!S.selectedEntityId) return log("# Select a fixture first", true);
-    if (!S.selectedFormat) return log("# Match format missing", true);
-    const mid = ($("matchKey").value || "").trim();
-    if (!mid) return log("# Melbet match ID missing", true);
+  st.phase = "result";
+  st.cur = { text: info.text, kind: info.kind };
+  st.curOv = !isNaN(ovIdx) ? ovIdx : null;
+  st.curBall = !isNaN(ballNo) ? ballNo : null;
+  renderBall(key);
+  scheduleOverDone(key, st, st.curOv);
+}
 
-    log("# Verifying match URL…");
-    const res = await postJson("/api/verify-match-url", {
-      url,
-      match_id: mid,
-      entity_match_id: S.selectedEntityId,
-      format: S.selectedFormat,
-      title: S.selectedFixture?.title || "",
-    });
-    if (res?.status === "success") {
-      S.activeEntityId = res.entity_match_id || S.selectedEntityId;
-      setVerified(true);
-      log(`# ✅ Verified → melbet=${res.match_id} entity=${res.entity_match_id}`);
-    } else {
-      log(`# ❌ ${res?.message || "Verify failed"}`, true);
-    }
+/* ========= Match object handler ========= */
+function newInnings(st) {
+  st.wk = 0; st.runs = 0; st.ov = "0.0"; st.has = false;
+  st.result = ""; st.brk = "";
+  st.seen.clear(); st.dots = []; st.dotsOver = null; st.lastCommId = null;
+  st.curOv = null; st.curBall = null;
+  st.batName = ""; st.bat = null;
+  if (st._dismissTimer) { clearTimeout(st._dismissTimer); st._dismissTimer = null; }
+  S.isFreeHitNext = false;
+}
+
+function infoFromComm(e) {
+  if (e.w) return { text: "W", kind: "wicket", chipText: wicketChipText(e), sub: e.dis ? wicketLabel(e.dis) : "" };
+  if (e.nb > 0) return { text: e.bat > 0 ? `NO BALL +${e.bat}` : "NO BALL", kind: "noball" };
+  if (e.wd > 0) {
+    const wr = Math.max(0, e.run - 1);
+    return { text: wr > 0 ? `WIDE +${wr}` : "WIDE", kind: "wide" };
+  }
+  if (e.six)  return { text: "6", kind: "six" };
+  if (e.four) return { text: "4", kind: "four" };
+  if (e.by > 0) return { text: "bye", kind: "raw", chipText: `${e.by}B` };
+  if (e.lb > 0) return { text: "legbye", kind: "raw", chipText: `${e.lb}LB` };
+  if (e.run === 0) return { text: "0", kind: "dot" };
+  return { text: String(e.run), kind: "raw" };
+}
+const commLegal = e => !(e.wd > 0 || e.nb > 0);
+
+function applyComm(key, m) {
+  const st = ms(key);
+  const list = (m.comm || []).slice().sort((a, b) => {
+    const na = Number(a.id), nb = Number(b.id);
+    if (!isNaN(na) && !isNaN(nb)) return na - nb;
+    return String(a.id || "").localeCompare(String(b.id || ""));
   });
-
-  /* Proxy / Stake — server-এ এগুলোর endpoint নেই (stake আসে .env-এর BET_STAKE থেকে) */
-  const markPreset = () => {
-    const v = ($("stakeInput").value || "").trim();
-    document.querySelectorAll(".stake-preset").forEach(b => b.classList.toggle("active", b.dataset.stake === v));
-  };
-  document.querySelectorAll(".stake-preset").forEach(b => {
-    b.addEventListener("click", () => { val("stakeInput", b.dataset.stake); markPreset(); });
-  });
-  on("stakeInput", "input", markPreset);
-  on("applyStakeBtn", "click", () => log("# Stake এখন server-এর .env (BET_STAKE) থেকে আসে — এখানকার মান bet-এ কাজ করবে না", true));
-  on("resetStakeBtn", "click", () => { val("stakeInput", ""); markPreset(); });
-  on("applyProxyBtn", "click", () => log("# Proxy: server-এ এখনো proxy endpoint নেই — প্রয়োগ হয়নি", true));
-  on("resetProxyBtn", "click", () => val("proxyInput", ""));
-
-  document.querySelectorAll("input.radio-look[data-kind]").forEach(cb => {
-    cb.addEventListener("change", async () => {
-      const kind = cb.dataset.kind;
-      const target = $(cb.dataset.target);
-      if (!cb.checked) {
-        if (target) target.hidden = true;
-        return;
+  if (!list.length) return;
+  const maxOv = Math.max(...list.map(e => e.ov));
+  const commLegalCount = list.filter(e => e.ov === maxOv && commLegal(e)).length;
+  const chipLegalCount = st.dots.filter(x => x.legal).length;
+  const chipOver = st.dotsOver;
+  let hasValueDiff = false;
+  if (chipOver === maxOv) {
+    const chipByBall = {};
+    st.dots.forEach(d => { if (d.legal && d.ballNo != null) chipByBall[d.ballNo] = d; });
+    for (const e of list) {
+      if (e.ov !== maxOv || !commLegal(e)) continue;
+      const cb = chipByBall[e.b];
+      if (cb) {
+        const expect = e.w ? wicketChipText(e) : (e.six ? "6" : e.four ? "4" : String(e.run));
+        if (cb.t !== expect) { hasValueDiff = true; break; }
       }
+    }
+  }
+  const shouldRebuild = (chipOver == null || maxOv > chipOver
+    || (maxOv === chipOver && commLegalCount > chipLegalCount) || hasValueDiff);
+  if (shouldRebuild) {
+    const prevWs = (st.dotsOver === maxOv) ? st.dots.filter(d => d.c === "w") : [];
+    st.dots = list.filter(e => e.ov === maxOv)
+      .map(e => ({
+        id: makeDotId(e.ov, e.b, commLegal(e), e.id, e.x),
+        ballNo: e.b, xball: e.x, ord: e.x || 0,
+        ...dotEntry(infoFromComm(e), commLegal(e))
+      }));
+    prevWs.forEach(w => {
+      const idx = st.dots.findIndex(d => d.id === w.id);
+      if (idx >= 0) { if (st.dots[idx].c !== "w") st.dots[idx] = w; }
+      else {
+        const ballNo = (w.ballNo != null) ? w.ballNo : NaN;
+        let insertAt = st.dots.length;
+        if (!isNaN(ballNo) && ballNo > 0) {
+          let seen = 0;
+          for (let i = 0; i < st.dots.length; i++) {
+            if (st.dots[i].legal) { seen++; if (seen >= ballNo) { insertAt = i; break; } }
+          }
+        }
+        st.dots.splice(insertAt, 0, w);
+      }
+    });
+    st.dotsOver = maxOv;
+  }
+  const newest = list[list.length - 1];
+  const isNewBall = newest.id !== st.lastCommId;
+  st.lastCommId = newest.id;
+  if (isNewBall && !isTest()) {
+    if (newest.nb > 0) S.isFreeHitNext = true;
+    else if (newest.wd === 0) S.isFreeHitNext = false;
+  }
+  if (isNewBall && (!st.evAt || Date.now() - st.evAt > FALLBACK_QUIET_MS)) {
+    _evSeq++;
+    const info = infoFromComm(newest);
+    st.lastBallAt = Date.now();
+    st.brk = "";
+    st.cur = info;
+    st.curOv = newest.ov;
+    st.curBall = newest.b;
+    st.phase = "result";
+    renderBall(key);
+    if (info.kind === "wicket" && info.sub) {
+      if (st._dismissTimer) clearTimeout(st._dismissTimer);
+      const sub = info.sub;
+      st._dismissTimer = setTimeout(() => {
+        st._dismissTimer = null;
+        if (st.cur && st.cur.kind === "wicket") {
+          _evSeq++;
+          st.cur = { text: sub, kind: "raw" };
+          renderBall(key);
+        }
+      }, WICKET_HOLD_MS);
+    }
+  }
+}
 
-      document.querySelectorAll("input.radio-look[data-kind]").forEach(o => {
-        if (o !== cb) {
-          o.checked = false;
-          const t = $(o.dataset.target);
-          if (t) t.hidden = true;
+function applySummary(key, m) {
+  const st = ms(key);
+  const parts = [];
+  let last = null;
+  ["a", "b"].forEach(side => {
+    const t = m[side];
+    if (!t || !t.sc) return;
+    parts.push(`${t.name || side.toUpperCase()} ${String(t.sc).replace(/^\*/, "")}`);
+    const re = /(\d+)\s*\/\s*(\d+)\s*\(\s*([\d.]+)\s*ov/gi;
+    let mm, lm = null;
+    while ((mm = re.exec(t.sc))) lm = mm;
+    if (lm) last = { side, runs: Number(lm[1]), wk: Number(lm[2]), ov: fmtOvers(lm[3]) };
+  });
+  st.sum = parts;
+  if (last && !(m.inn > 0 && m.score)) {
+    st.runs = last.runs; st.wk = last.wk; st.ov = last.ov;
+    st.bat = last.side; st.has = true;
+  }
+}
+
+function handleMatch(key, m) {
+  if (!key || (m.id && String(m.id) !== key)) return;
+  const st = ms(key);
+  if (m.ts && st.objTs && m.ts < st.objTs) return;
+  if (m.ts) st.objTs = m.ts;
+  if (m.a || m.b) TEAMS[key] = { a: m.a?.name || TEAMS[key]?.a, b: m.b?.name || TEAMS[key]?.b };
+  if (m.fmt && !S.fmt) { S.fmt = m.fmt; if ($("type")) $("type").value = m.fmt; }
+  if (m.start) START[key] = m.start;
+  if (m.status) setMatchStatus(key, m.status);
+  const mo = Number(m.max) || 0;
+  if (mo > 0 && mo !== st.maxOv) { st.maxOv = mo; log(`# overs limit: ${mo}`); }
+  if (m.toss) st.toss = String(m.toss);
+  if (m.result) {
+    if (m.result !== st.result && key === S.matchKey) log(`# result: ${esc(m.result)}`);
+    st.result = String(m.result);
+  }
+  applySummary(key, m);
+  applyPlayState(m, key);
+  const inn = Number(m.inn) || 0;
+  if (inn > 0 && m.score) {
+    if (st.order != null && inn !== st.order) newInnings(st);
+    st.order = inn;
+    st.runs = m.score.runs;
+    st.wk = m.score.wk;
+    st.ov = fmtOvers(m.score.ov);
+    if (m.bat) st.bat = m.bat;
+    st.has = true;
+  }
+  applyComm(key, m);
+  showStatus(key);
+  renderLive(key);
+}
+
+/* ========= Match status ========= */
+const STATUS = {};
+const START = {};
+const STATUS_VIEW = {
+  started:     ["LIVE",     "var(--green)"],
+  not_started: ["UPCOMING", "var(--yellow)"],
+  completed:   ["FINISHED", "var(--text-muted)"],
+  cancelled:   ["CANCELLED", "var(--red)"]
+};
+const statusView = s => STATUS_VIEW[s] || [String(s || "-").toUpperCase(), "var(--cyan)"];
+const isLiveKey = key => !STATUS[key] || STATUS[key] === "started";
+
+function fmtStart(v) {
+  const n = Number(v);
+  if (!n) return String(v);
+  const d = new Date(n > 1e11 ? n : n * 1000);
+  return isNaN(d) ? String(v) : d.toLocaleString();
+}
+function setMatchStatus(key, s) {
+  s = String(s || "").toLowerCase();
+  if (!STATUS_VIEW[s] || STATUS[key] === s) return;
+  STATUS[key] = s;
+  const [txt, col] = STATUS_VIEW[s];
+  document.querySelectorAll("#fixture tr").forEach(tr => {
+    if (tr.dataset.key !== key) return;
+    tr.dataset.status = s;
+    const sp = tr.querySelector("td:last-child span");
+    if (sp) { sp.textContent = txt; sp.style.color = col; }
+  });
+  if (key === S.matchKey) log(`# status: ${esc(txt)}`);
+}
+
+function resetViewport() {
+  if (EL.score) EL.score.textContent = "0-0";
+  if (EL.overTxt) EL.overTxt.textContent = "0.0 OVER";
+  if (EL.team) EL.team.textContent = "--";
+  if (EL.status) EL.status.innerHTML = "";
+}
+
+async function fetchBaseline(key, tries) {
+  tries = tries || 0;
+  if (!S.matchKey || key !== S.matchKey) return;
+  if (_baselineTimer) { clearTimeout(_baselineTimer); _baselineTimer = null; }
+  if (_baselineAbort) { _baselineAbort.abort(); _baselineAbort = null; }
+  const ctrl = new AbortController();
+  _baselineAbort = ctrl;
+  const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
+  try {
+    const res = await fetch(`${API_BASE}/api/match/${encodeURIComponent(key)}`, { signal: ctrl.signal });
+    clearTimeout(timer);
+    if (!res.ok) {
+      if (tries < BASELINE_MAX_TRIES)
+        _baselineTimer = setTimeout(() => fetchBaseline(key, tries + 1), BASELINE_RETRY_MS);
+      return;
+    }
+    const json = await res.json();
+    if (!json.data) return;
+    if (key === S.matchKey) handleMatch(key, json.data);
+  } catch (e) {
+    clearTimeout(timer);
+    if (e.name === "AbortError") return;
+  } finally {
+    if (_baselineAbort === ctrl) _baselineAbort = null;
+  }
+}
+
+let _hinted = false;
+function updateViewport(m) {
+  if (!S.matchKey) {
+    if (S.pendingKey) return;
+    if (!_hinted) { log("# Select a match from Fixture."); _hinted = true; }
+    if (EL.status) EL.status.textContent = "Select a match from Fixture";
+    setBallIdle();
+    return;
+  }
+  if (m.id && String(m.id) !== S.matchKey) return;
+  if (m.t === "ev") handleEvent(S.matchKey, m);
+  else if (m.t === "match") handleMatch(S.matchKey, m);
+}
+
+/* ========= Controls ========= */
+function startAll() {
+  if (S.started) return;
+  S.started = true;
+  startLiveListener();
+  log("# Live listener started.");
+}
+function stopAll() {
+  S.started = false;
+  stopLiveListener();
+  pieOff();
+  if (_baselineTimer) { clearTimeout(_baselineTimer); _baselineTimer = null; }
+  if (_baselineAbort) { _baselineAbort.abort(); _baselineAbort = null; }
+  setActive(false);
+  resetBall();
+  log("# Live listener stopped.");
+}
+function setActive(on) {
+  S.active = !!on;
+  const b = $("activeBtn");
+  if (!b) return;
+  b.classList.toggle("on", !!on);
+  b.textContent = on ? "ACTIVE MATCH" : "ACTIVE";
+}
+
+/* ========= Settings ========= */
+function _readSettings() {
+  try { return JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}'); } catch { return {}; }
+}
+function _writeSettings(data) {
+  try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(data)); } catch {}
+}
+function saveDropdownSetting(name, url, percent) {
+  const d = _readSettings();
+  d[name] = { url, percent, ts: Date.now() };
+  _writeSettings(d);
+}
+function removeDropdownSetting(name) {
+  const d = _readSettings();
+  delete d[name];
+  _writeSettings(d);
+}
+
+/* ========= Extra control handlers ========= */
+async function applyStake(val) {
+  const s = Number(val);
+  if (!Number.isFinite(s) || s < 1) return log("# ❌ Invalid stake", true);
+  try {
+    const res = await postApiJson("/api/stake", { stake: s });
+    if (res?.status === "success") {
+      if ($("stakeInput")) $("stakeInput").value = s;
+      document.querySelectorAll(".stake-preset").forEach(b => {
+        b.classList.toggle("active", Number(b.dataset.stake) === s);
+      });
+      log(`# ✅ Stake = ${s}`);
+    } else log(`# ❌ ${esc(res?.message || "Stake apply failed")}`, true);
+  } catch (err) { log(`# ❌ ${esc(err.message)}`, true); }
+}
+
+function initExtraControls() {
+  $("applyProxyBtn")?.addEventListener("click", async () => {
+    const proxy = $("proxyInput")?.value.trim() || "";
+    if (!proxy) return log("# Proxy URL required", true);
+    try {
+      const res = await postApiJson("/api/proxy/apply", { proxy });
+      if (res?.status === "success") {
+        if ($("proxyStatus")) { $("proxyStatus").textContent = `Active: ${proxy}`; $("proxyStatus").style.color = "var(--green)"; }
+        log("# ✅ Proxy applied");
+      } else log(`# ❌ ${esc(res?.message || "Proxy apply failed")}`, true);
+    } catch (err) { log(`# ❌ ${esc(err.message)}`, true); }
+  });
+  $("resetProxyBtn")?.addEventListener("click", async () => {
+    if ($("proxyInput")) $("proxyInput").value = "";
+    if ($("proxyStatus")) { $("proxyStatus").textContent = "No proxy active"; $("proxyStatus").style.color = "var(--text-muted)"; }
+    try { await postApiJson("/api/proxy/reset", {}); } catch {}
+    log("# Proxy reset");
+  });
+  $("applyStakeBtn")?.addEventListener("click", () => applyStake($("stakeInput")?.value));
+  $("resetStakeBtn")?.addEventListener("click", () => applyStake(15));
+  document.querySelectorAll(".stake-preset").forEach(btn => {
+    btn.addEventListener("click", () => applyStake(btn.dataset.stake));
+  });
+  $("submitSiteBtn")?.addEventListener("click", async () => {
+    const url = $("site")?.value.trim() || "";
+    if (!url) return log("# Website URL required", true);
+    try {
+      const res = await postApiJson("/api/launch", { website_url: url });
+      if (res?.status === "success") log("# ✅ Browser launching...");
+      else log(`# ❌ ${esc(res?.message || "Launch failed")}`, true);
+    } catch (err) { log(`# ❌ ${esc(err.message)}`, true); }
+  });
+  $("verifyBtn")?.addEventListener("click", async () => {
+    const url = $("matchUrl")?.value.trim() || "";
+    if (!url) return log("# Match URL required", true);
+    try {
+      const res = await postApiJson("/api/verify-match-url", {
+        url,
+        match_id: $("matchKey")?.value || "",
+        entity_match_id: $("entityKey")?.value || "",
+        format: $("type")?.value || "",
+      });
+      if (res?.status === "success") {
+        $("verifyBtn").classList.add("verified");
+        $("verifyBtn").textContent = "✓";
+        log("# ✅ Verified");
+      } else log(`# ❌ Verify failed: ${esc(res?.message || "")}`, true);
+    } catch (err) { log(`# ❌ ${esc(err.message)}`, true); }
+  });
+  $("resetVerifyBtn")?.addEventListener("click", () => {
+    $("verifyBtn")?.classList.remove("verified");
+    if ($("verifyBtn")) $("verifyBtn").textContent = "VERIFY";
+    log("# Verify reset");
+  });
+  $("lockBtn")?.addEventListener("click", async () => {
+    const isLocked = $("lockBtn")?.classList.contains("locked");
+    if (!isLocked) {
+      const mid = $("matchKey")?.value.trim() || "";
+      if (!mid) return log("# Match ID required", true);
+      try {
+        const res = await postApiJson("/api/lock", { match_id: mid });
+        if (res?.status === "success") {
+          $("lockBtn").classList.add("locked");
+          $("lockBtn").classList.remove("unlocked");
+          $("lockBtn").innerHTML = '<i class="fa-solid fa-lock"></i> UNLOCK';
+          log("# 🔒 Locked");
+        }
+      } catch (err) { log(`# ❌ ${esc(err.message)}`, true); }
+    } else $("resetLockBtn")?.click();
+  });
+  $("resetLockBtn")?.addEventListener("click", async () => {
+    try {
+      const res = await postApiJson("/api/unlock", {});
+      if (res?.status === "success") {
+        $("lockBtn")?.classList.remove("locked");
+        $("lockBtn")?.classList.add("unlocked");
+        if ($("lockBtn")) $("lockBtn").innerHTML = '<i class="fa-solid fa-lock-open"></i> LOCK';
+        log("# Lock reset");
+      }
+    } catch (err) { log(`# ❌ ${esc(err.message)}`, true); }
+  });
+  $("bAdmin")?.addEventListener("click", () => { loadFixtures(); log("# Manual fixture refresh"); });
+}
+
+/* ========= Init ========= */
+window.addEventListener("DOMContentLoaded", () => {
+  initRings();
+  const canvasEl = $("latChart");
+  if (canvasEl && window.Chart) {
+    chart = new Chart(canvasEl, {
+      type: "pie",
+      data: {
+        labels: ["R", "B"],
+        datasets: [{ data: [1, 1], backgroundColor: [GREY, GREY], borderColor: "#1a1d28", borderWidth: 2 }]
+      },
+      options: {
+        responsive: false,
+        maintainAspectRatio: false,
+        animation: false,
+        plugins: { legend: { display: false }, tooltip: { enabled: false } }
+      }
+    });
+  } else if (canvasEl && !window.Chart) {
+    log("# Chart.js not loaded — pie chart disabled", true);
+  }
+
+  $("activeBtn")?.addEventListener("click", activateMatch);
+
+  document.querySelectorAll("input.radio-look[data-target]").forEach(cb => {
+    cb.addEventListener("change", () => {
+      const target = document.getElementById(cb.dataset.target);
+      if (target) target.hidden = !cb.checked;
+    });
+  });
+
+  document.querySelectorAll(".dropdown").forEach(dd => {
+    const group = dd.closest(".option-group");
+    const groupName = group?.dataset.group || "";
+    const urlInput = dd.querySelector(".url-input");
+    if (urlInput) urlInput.addEventListener("input", () => urlInput.classList.remove("need"));
+    dd.querySelectorAll(".btns button").forEach(btn => {
+      btn.addEventListener("click", async (e) => {
+        e.preventDefault();
+        if (btn.classList.contains("mulling-btn")) {
+          const kind = btn.dataset.kind || groupName.toLowerCase();
+          btn.disabled = true;
+          try {
+            const res = await postApiJson(`/api/mulling/${kind}`, { enabled: true });
+            if (res?.status === "success") log(`# ✅ ${esc(kind)} mulling ON`);
+            else log(`# ❌ ${esc(res?.message || "Mulling failed")}`, true);
+          } catch (err) { log(`# ❌ ${esc(err.message)}`, true); }
+          finally { btn.disabled = false; }
+          return;
+        }
+        if (btn.classList.contains("stop")) {
+          const kind = btn.dataset.kind || groupName.toLowerCase();
+          btn.disabled = true;
+          try {
+            const res = await postApiJson(`/api/mulling/${kind}`, { enabled: false });
+            if (res?.status === "success") log(`# ${esc(kind)} mulling OFF`);
+            else log(`# ❌ ${esc(res?.message || "Stop failed")}`, true);
+          } catch (err) { log(`# ❌ ${esc(err.message)}`, true); }
+          finally { btn.disabled = false; }
+          return;
+        }
+        if (btn.classList.contains("submit")) {
+          const url = urlInput?.value.trim() || "";
+          if (!url) { log(`# Match URL required for ${esc(groupName)}`, true); urlInput?.classList.add("need"); return; }
+          urlInput.classList.remove("need");
+          const pct = btn.textContent.trim();
+          log(`# Set <b>${esc(groupName)}</b>: ${esc(pct)} — ${esc(url)}`);
+          saveDropdownSetting(groupName, url, pct);
+        } else if (btn.classList.contains("edit")) {
+          if (urlInput) urlInput.value = "";
+          removeDropdownSetting(groupName);
+          log(`# Reset: ${esc(groupName)}`);
         }
       });
-
-      if (kind === "batsman" || kind === "wicket") {
-        if (!S.workerLaunched[kind]) {
-          const url = ($("site").value || "").trim();
-          if (!url) { cb.checked = false; return log("# Website URL required", true); }
-          log(`# Launching ${kind} browser (separate profile)…`);
-          const res = await postJson(`/api/launch-worker/${kind}`, { website_url: url });
-          if (res?.status === "success") {
-            S.workerLaunched[kind] = true;
-            log(`# ✅ ${kind} browser opened — login + open verified match URL manually`);
-            if (target) target.hidden = false;
-          } else {
-            cb.checked = false;
-            log(`# ❌ ${kind} launch failed: ${res?.message}`, true);
-          }
-        } else if (target) {
-          target.hidden = false;
-        }
-      } else if (target) {
-        target.hidden = false;
-      }
     });
   });
 
-  document.querySelectorAll(".mulling-btn").forEach(btn => {
-    btn.addEventListener("click", async () => {
-      const kind = btn.dataset.kind;
-      const wanted = !S.mulling[kind];
-      if (wanted) {
-        if (S.guardKilled) return log("# Kill-switch ON — আগে Resume করুন", true);
-        if (!S.isVerified) return log("# Verify a match first", true);
-        if (!S.activeEntityId) return log("# No active entity match", true);
-        if ((kind === "batsman" || kind === "wicket") && !S.workerLaunched[kind])
-          return log(`# Open ${kind} browser first (click checkbox)`, true);
-      }
-      log(`# ${kind} mulling → ${wanted ? "ON" : "OFF"}…`);
-      const res = await postJson(`/api/mulling/${kind}`, { enabled: wanted });
-      if (res?.status === "success") {
-        setMulling(kind, wanted);
-        log(`# ✅ ${res.message}`);
-      } else {
-        log(`# ❌ ${res?.message || "Mulling failed"}`, true);
-      }
-    });
+  $("bStop")?.addEventListener("click", stopAll);
+  $("bRestart")?.addEventListener("click", () => { stopAll(); setTimeout(startAll, 300); });
+  $("bAuto")?.addEventListener("click", () => {
+    S.auto = !S.auto;
+    const btn = $("bAuto");
+    if (btn) { btn.style.background = S.auto ? "var(--cyan)" : ""; btn.style.color = S.auto ? "#000" : ""; }
+    if (S.auto && !S.started && S.pendingKey) activateMatch();
   });
 
-  document.querySelectorAll(".btns .stop").forEach(btn => {
-    btn.addEventListener("click", async () => {
-      const kind = btn.dataset.kind;
-      if (!kind || !S.mulling[kind]) return;
-      const res = await postJson(`/api/mulling/${kind}`, { enabled: false });
-      if (res?.status === "success") {
-        setMulling(kind, false);
-        log(`# ${kind} mulling stopped`);
-      }
-    });
+  initExtraControls();
+  startAll();
+  loadFixtures();
+  setInterval(() => loadFixtures(true), FIXTURE_POLL_MS);
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
+      loadFixtures(true);
+      if (_pieData.dirty) _pieScheduleRaf();
+      if (S.started && (!S.ws || S.ws.readyState !== WebSocket.OPEN)) startLiveListener();
+    }
   });
+
+  setBallIdle();
 });
