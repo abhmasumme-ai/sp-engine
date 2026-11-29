@@ -256,6 +256,7 @@ entity_push_task = None
 armed_workers: set = set()
 entity_fixture_cache: dict[str, dict] = {}
 entity_last_state: dict[str, dict] = {}
+entity_last_raw: dict[str, dict] = {}      # debug + snapshot: শেষ raw match_info/live
 preview_entity_match_id = None
 _last_seen_entity_mid = None
 _entity_debug_log = deque(maxlen=20)
@@ -412,6 +413,7 @@ def _fixture_from_push(mid: str, info: dict) -> dict:
              or "Unknown match")
     return {
         "match_id": str(mid), "title": title,
+        "team_a": ta.get("name") or "", "team_b": tb.get("name") or "",
         "format": info.get("format_str") or "—",
         "status": info.get("status_str") or "Live",
         "date_start": info.get("date_start_ist") or info.get("date_start") or "",
@@ -436,8 +438,9 @@ def _extract_game_id(url: str):
 
 def _extract_score(mi: dict, li: dict, bd: dict):
     runs = wickets = None
+    ls = li.get("live_score") if isinstance(li.get("live_score"), dict) else {}
     ta = mi.get("teama") if isinstance(mi.get("teama"), dict) else {}
-    for src in (ta, li, bd):
+    for src in (ls, li, bd, ta):
         if not isinstance(src, dict):
             continue
         if runs is None:
@@ -462,6 +465,37 @@ def _extract_score(mi: dict, li: dict, bd: dict):
     if runs is None:
         return None
     return f"{runs} - {wickets or 0}"
+
+
+def _update_bat_state(state: dict, mi: dict, li: dict, bd: dict):
+    """কোন টিম ব্যাট করছে (a/b) তা state-এ ধরে রাখে।"""
+    ta = mi.get("teama") if isinstance(mi.get("teama"), dict) else {}
+    tb = mi.get("teamb") if isinstance(mi.get("teamb"), dict) else {}
+    for side, t in (("a", ta), ("b", tb)):
+        if t.get("team_id") is not None:
+            state[f"{side}_id"] = str(t["team_id"])
+        if t.get("name"):
+            state[f"{side}_name"] = t["name"]
+
+    inn = li.get("live_inning") if isinstance(li.get("live_inning"), dict) else {}
+    bid = li.get("batting_team_id") or inn.get("batting_team_id") or bd.get("batting_team_id")
+    side = None
+    if bid is not None:
+        bid = str(bid)
+        if bid == state.get("a_id"):
+            side = "a"
+        elif bid == state.get("b_id"):
+            side = "b"
+    if side is None and (ta or tb):
+        a_sc = bool(ta.get("scores_full") or ta.get("scores"))
+        b_sc = bool(tb.get("scores_full") or tb.get("scores"))
+        if a_sc and not b_sc:
+            side = "a"
+        elif b_sc and not a_sc:
+            side = "b"
+    if side:
+        state["bat_side"] = side
+        state["bat_name"] = state.get(f"{side}_name")
 
 
 def _guard_payload() -> dict:
@@ -500,6 +534,7 @@ def fetch_entity_fixtures(status: str) -> list:
                  or "Unknown match")
         out.append({
             "match_id": str(it["match_id"]), "title": title,
+            "team_a": ta.get("name") or "", "team_b": tb.get("name") or "",
             "format": it.get("format_str") or "—",
             "status": it.get("status_str") or {
                 "3": "Live", "1": "Upcoming", "2": "Completed", "4": "Cancelled"
@@ -507,6 +542,48 @@ def fetch_entity_fixtures(status: str) -> list:
             "date_start": it.get("date_start_ist") or it.get("date_start") or "",
         })
     return out
+
+
+def fetch_entity_live(mid: str) -> dict:
+    q = urlencode({"token": ENTITY_API_TOKEN})
+    req = URLRequest(f"{ENTITY_REST_BASE}/matches/{mid}/live?{q}",
+                     headers={"Accept": "application/json"})
+    try:
+        with urlopen(req, timeout=15) as r:
+            data = json.loads(r.read().decode("utf-8"))
+    except HTTPError as e:
+        raise RuntimeError(f"Entity REST HTTP {e.code}") from None
+    except (URLError, TimeoutError, json.JSONDecodeError) as e:
+        raise RuntimeError(f"Entity REST ({type(e).__name__})") from None
+    if not isinstance(data, dict) or data.get("status") != "ok":
+        raise RuntimeError("Entity live invalid response")
+    resp = data.get("response")
+    if not isinstance(resp, dict):
+        raise RuntimeError("Entity live invalid body")
+    return resp
+
+
+async def _preview_rest_fill(mid: str):
+    """ACTIVE চাপার সাথে সাথে চলতি over-এর আগের ball গুলো REST থেকে এনে UI-কে দেয়।"""
+    if not (ENTITY_API_TOKEN and ENTITY_REST_BASE):
+        return
+    try:
+        resp = await asyncio.to_thread(fetch_entity_live, mid)
+    except Exception as e:
+        print(f"[preview-rest] {mid}: {type(e).__name__}: {e}")
+        return
+    li = resp.get("live") if isinstance(resp.get("live"), dict) else resp
+    st = entity_last_state.setdefault(mid, {})
+    mi = (entity_last_raw.get(mid) or {}).get("match_info") or {}
+    entity_last_raw[mid] = {"match_info": mi, "live": li}
+    _update_bat_state(st, mi, li, {})
+    print(f"[preview-rest] {mid} ok keys={list(li.keys())[:12]}")
+    if mid in (str(preview_entity_match_id), str(active_entity_match_id)):
+        await manager.broadcast({
+            "type": "match_info",
+            "bat_side": st.get("bat_side"), "bat_team": st.get("bat_name"),
+            "response": {"match_id": mid, "match_info": mi, "live": li},
+        })
 
 
 async def _prefetch_fixtures():
@@ -646,14 +723,35 @@ async def _handle_entity_message(payload: dict):
             "type": "entity_match_info", "entity_match_id": mid, "teams": state["teams"],
         })
 
+    _update_bat_state(state, mi, li, bd)
+
+    # -------- Forward match_info / live to UI --------
+    if mi or li:
+        prev = entity_last_raw.get(mid, {})
+        entity_last_raw[mid] = {
+            "match_info": mi or prev.get("match_info") or {},
+            "live": li or prev.get("live") or {},
+        }
+        if is_shown:
+            await manager.broadcast({
+                "type": "match_info",
+                "bat_side": state.get("bat_side"), "bat_team": state.get("bat_name"),
+                "response": {"match_id": mid, "match_info": mi, "live": li},
+            })
+
     # -------- Score (when no ball_event) --------
     be = rd.get("ball_event")
     if not be:
         s = _extract_score(mi, li, bd)
+        ls = li.get("live_score") if isinstance(li.get("live_score"), dict) else {}
         if s:
             state["score"] = s
             if is_shown:
-                await manager.broadcast({"type": "match_update", "entity_match_id": mid, "score": s})
+                await manager.broadcast({
+                    "type": "match_update", "entity_match_id": mid,
+                    "score": s, "over": ls.get("overs"),
+                    "bat_side": state.get("bat_side"), "bat_team": state.get("bat_name"),
+                })
         return
 
     # -------- Ball event --------
@@ -673,7 +771,7 @@ async def _handle_entity_message(payload: dict):
         ))
     eid = str(eid) if eid is not None else ""
 
-    score = _extract_score(mi, li, bd)
+    score = _extract_score(mi, li, {})
     event = {
         "type": "entity_ball_event", "entity_match_id": mid, "event_id": eid,
         "event": et, "kind": classify_entity_event(et),
@@ -684,6 +782,7 @@ async def _handle_entity_message(payload: dict):
         "striker_id": bd.get("striker_id") or bd.get("player_id"),
         "bowler": bd.get("bowler"), "score": score,
         "teams": state.get("teams"),
+        "bat_side": state.get("bat_side"), "bat_team": state.get("bat_name"),
     }
     ts = payload.get("timestamp")
     try:
@@ -962,7 +1061,16 @@ async def set_preview(data: PreviewRequest):
         "teams": st.get("teams") or fx.get("title") or "",
         "score": st.get("score"),
         "event": st.get("event"),
+        "bat_side": st.get("bat_side"), "bat_team": st.get("bat_name"),
     })
+    raw = entity_last_raw.get(mid)
+    if raw:
+        await manager.broadcast({
+            "type": "match_info",
+            "bat_side": st.get("bat_side"), "bat_team": st.get("bat_name"),
+            "response": {"match_id": mid, **raw},
+        })
+    _spawn(_preview_rest_fill(mid))
     return {"status": "success"}
 
 
@@ -1023,7 +1131,9 @@ async def verify_match_url(data: VerifyRequest):
         "match_id": active_entity_match_id,
         "melbet_match_id": current_match_id,
     })
-    await manager.broadcast({"type": "entity_match_info", "teams": teams})
+    await manager.broadcast({
+        "type": "entity_match_info", "entity_match_id": active_entity_match_id, "teams": teams,
+    })
     await manager.broadcast({
         "type": "verified", "match_id": current_match_id,
         "entity_match_id": active_entity_match_id,
@@ -1187,6 +1297,16 @@ async def debug_entity():
         "cached_fixtures": {k: v.get("title") for k, v in entity_fixture_cache.items()},
         "recent_messages": list(_entity_debug_log),
         "odds_cache_ready": odds_cache.is_ready(current_match_id) if current_match_id else False,  # ✅
+    }
+
+
+@app.get("/api/debug/entity/last/{mid}")
+async def debug_entity_last(mid: str):
+    return {
+        "status": "success",
+        "known": mid in entity_last_state,
+        "state": entity_last_state.get(mid),
+        "raw": entity_last_raw.get(mid),
     }
 
 
