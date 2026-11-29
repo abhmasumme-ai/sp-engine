@@ -1,15 +1,12 @@
+from odds_cache import odds_cache
+
+
 class BatsmanWorker:
     def __init__(self, engine, match_id):
         self.engine = engine
         self.match_id = match_id
 
     async def on_batsman_runs(self, striker_id=None, striker_name=None, line_value="31.5"):
-        """Called by api_server on wicket events — bet Under on the striker's runs.
-
-        striker_name: Entity থেকে আসা নাম (লাইভ ফ্লোতে এটাই ব্যবহার হয়)।
-        striker_id:   শুধু Melbet-এর নিজস্ব playerId হলে দিন (যেমন run_batsman.py)।
-                      Entity Sports-এর আইডি এখানে দেবেন না, দুটো আলাদা সিস্টেম।
-        """
         return await self.process_wicket(
             striker_name=striker_name,
             striker_id=striker_id,
@@ -24,7 +21,14 @@ class BatsmanWorker:
             print("⚠️ [Batsman] স্ট্রাইকার অজানা — বেট স্কিপ করা হলো।")
             return False
 
-        game_events = await self.engine.get_latest_odds(self.match_id)
+        # 🚀 cached data ব্যবহার (fetch-এ 150-450ms সাশ্রয়)
+        game_events = odds_cache.get_data(self.match_id)
+        if game_events:
+            print("⚡ [Batsman] Cache DATA HIT")
+        else:
+            print("🐢 [Batsman] Cache MISS — fetching fresh odds...")
+            game_events = await self.engine.get_latest_odds(self.match_id)
+
         if not game_events:
             print("⚠️ [Batsman] ওডস পাওয়া যায়নি।")
             return False
