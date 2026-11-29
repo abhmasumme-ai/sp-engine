@@ -12,9 +12,10 @@
 <header>
   <div class="brand"><i class="fa-solid fa-display"></i> Control panel</div>
   <div class="ctrl">
-    <div>Entity: <span id="entityStatus" style="color:var(--yellow);font-weight:600;">○ Disconnected</span></div>
-    <div>Launch Browser<button id="bLaunch" title="Launch Browser"><i class="fa-solid fa-rocket"></i></button></div>
-    <div>Kill<button id="bKill" title="Kill-switch: stop all bets"><i class="fa-solid fa-ban"></i></button></div>
+    <div>server: <span id="entityStatus" style="color:var(--yellow);font-weight:600;">○ Disconnected</span></div>
+    <div>Admin<button id="bAdmin" title="Status"><i class="fa-solid fa-gear"></i></button></div>
+    <div>launcher<button id="bAuto" title="Auto"><i class="fa-solid fa-rocket"></i></button></div>
+    <div>kill<button id="bRestart" title="Restart"><i class="fa-solid fa-ban"></i></button></div>
     <div>Stop<button id="bStop" title="Stop"><i class="fa-solid fa-power-off"></i></button></div>
   </div>
 </header>
@@ -25,15 +26,36 @@
       <div class="tag"><i class="fa-solid fa-compass"></i> Navigation</div>
       <form class="box" id="adminForm" autocomplete="off">
 
+        <label for="proxyInput">PROXY</label>
+        <div class="input-row">
+          <input id="proxyInput" class="url-input" placeholder="http://user:pass@host:port">
+          <button type="button" id="applyProxyBtn" class="btn-action"><i class="fa-solid fa-check"></i></button>
+          <button type="button" id="resetProxyBtn" class="btn-reset"><i class="fa-solid fa-rotate-left"></i></button>
+        </div>
+        <small id="proxyStatus" class="status-line">No proxy active</small>
+
+        <div class="sep"></div>
+
         <label for="site">WEBSITE URL <span style="color:var(--red)">*</span></label>
         <input id="site" name="site" class="url-input" value="https://melbet-7626.pro" placeholder="https://...">
         <button type="button" id="submitSiteBtn" class="launch-btn">
           <i class="fa-solid fa-rocket"></i> SUBMIT &amp; LAUNCH
         </button>
 
+        <div class="sep"></div>
+
         <label for="matchUrl">MATCH URL</label>
         <input id="matchUrl" class="url-input" placeholder="Copy from Chrome URL bar">
-        <button type="button" id="verifyBtn" class="verify-btn">VERIFY</button>
+        <div class="btn-row">
+          <button type="button" id="verifyBtn" class="verify-btn">
+            <i class="fa-solid fa-check"></i> VERIFY
+          </button>
+          <button type="button" id="resetVerifyBtn" class="btn-reset" title="Reset Verify">
+            <i class="fa-solid fa-rotate-left"></i>
+          </button>
+        </div>
+
+        <div class="sep"></div>
 
         <label for="matchKey">MELBET MATCH KEY</label>
         <input id="matchKey" name="matchId" readonly placeholder="Open a match in browser">
@@ -44,9 +66,32 @@
         <label for="type">MATCH FORMAT</label>
         <input id="type" name="type" readonly>
 
-        <button type="button" id="lockBtn" class="lock-btn unlocked">
-          <i class="fa-solid fa-lock-open"></i> LOCK
-        </button>
+        <div class="btn-row">
+          <button type="button" id="lockBtn" class="lock-btn unlocked">
+            <i class="fa-solid fa-lock-open"></i> LOCK
+          </button>
+          <button type="button" id="resetLockBtn" class="btn-reset" title="Reset Lock">
+            <i class="fa-solid fa-rotate-left"></i>
+          </button>
+        </div>
+
+        <div class="sep"></div>
+
+        <label for="stakeInput">BET STAKE (৳)</label>
+        <div class="input-row">
+          <input id="stakeInput" type="number" min="1" step="1" placeholder="15">
+          <button type="button" id="applyStakeBtn" class="btn-action primary"><i class="fa-solid fa-coins"></i></button>
+          <button type="button" id="resetStakeBtn" class="btn-reset"><i class="fa-solid fa-rotate-left"></i></button>
+        </div>
+        <div class="stake-presets">
+          <button type="button" class="stake-preset" data-stake="15">15</button>
+          <button type="button" class="stake-preset" data-stake="20">20</button>
+          <button type="button" class="stake-preset" data-stake="100">100</button>
+          <button type="button" class="stake-preset" data-stake="500">500</button>
+          <button type="button" class="stake-preset" data-stake="1000">1000</button>
+          <button type="button" class="stake-preset" data-stake="2000">2000</button>
+          <button type="button" class="stake-preset" data-stake="5000">5000</button>
+        </div>
 
         <div class="option-group" data-group="Delivery">
           <div class="option-row">
@@ -86,7 +131,6 @@
             </div>
           </div>
         </div>
-
       </form>
     </div>
   </section>
@@ -118,7 +162,7 @@
       <div>
         <div class="tag">
           <i class="fa-regular fa-file-lines"></i> Fixture
-          <button class="refresh-fixtures" id="refreshFixtures" type="button">Refresh</button>
+          <button type="button" id="activeBtn">ACTIVE</button>
         </div>
         <div class="table-container">
           <table>
@@ -144,10 +188,27 @@
           <div class="bar"><span id="barOddsTxt">0ms</span><i id="barOdds" style="height:20px;background:var(--cyan)"></i>Odds</div>
         </div>
       </div>
+
+      <div>
+        <div class="tag"><i class="fa-solid fa-temperature-full"></i> Indicator</div>
+        <div class="rings" id="rings"></div>
+      </div>
+
+      <div>
+        <div class="tag"><i class="fa-regular fa-clock"></i> Latency</div>
+        <div class="latency">
+          <canvas id="latChart" width="90" height="90"></canvas>
+          <div class="legend">
+            <div>R<span style="background:var(--red)"></span><b id="lgR">0ms</b></div>
+            <div>B<span style="background:var(--cyan)"></span><b id="lgB">0ms</b></div>
+          </div>
+        </div>
+      </div>
     </div>
   </div>
 </div>
 
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
 <script src="script.js"></script>
 </body>
 </html>
