@@ -292,6 +292,65 @@ tbody tr.selected { background: rgba(23,240,224,.12); }
 #activeBtn:hover { border-color: var(--cyan); color: var(--cyan); }
 #activeBtn.on { background: var(--cyan); color: #000; border-color: var(--cyan); }
 
+/* ============================================================
+   Fixture tabs (Live / Upcoming / Finished) — JS তৈরি করে
+   ============================================================ */
+.fx-tabs { display: flex; align-items: center; gap: 4px; margin-left: 10px; text-transform: none; }
+.fx-tab {
+  display: inline-flex; align-items: center; gap: 6px;
+  background: var(--bg-tertiary); border: 1px solid var(--border-color); color: var(--text-muted);
+  padding: 3px 10px; border-radius: 4px; font-size: 11px; font-weight: 700; font-family: inherit;
+  text-transform: uppercase; letter-spacing: .4px; cursor: pointer; transition: all .15s ease;
+}
+.fx-tab:hover { border-color: var(--cyan); color: var(--cyan); }
+.fx-tab.on { background: var(--cyan); color: #000; border-color: var(--cyan); }
+.fx-tab .n { font-size: 10px; font-weight: 700; opacity: .75; font-variant-numeric: tabular-nums; }
+.fx-dot { display: none; width: 6px; height: 6px; border-radius: 50%; background: var(--green); }
+.fx-tab[data-tab="live"].has .fx-dot { display: inline-block; animation: livePulse 1.4s ease-in-out infinite; }
+.fx-tab[data-tab="live"].on .fx-dot { background: #000; }
+@keyframes livePulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: .35; transform: scale(.7); } }
+.fx-meta { font-size: 10px; font-weight: 400; color: var(--text-muted); margin-left: 6px; white-space: nowrap; }
+.fx-refresh {
+  background: transparent; border: 1px solid var(--border-color); color: var(--text-muted);
+  width: 24px; height: 24px; border-radius: 4px; cursor: pointer; font-size: 11px;
+  display: inline-flex; align-items: center; justify-content: center; transition: all .15s ease;
+}
+.fx-refresh:hover { border-color: var(--cyan); color: var(--cyan); }
+.fx-refresh.spin i { animation: fxSpin .8s linear infinite; }
+@keyframes fxSpin { to { transform: rotate(360deg); } }
+
+/* fixture table */
+tbody tr { cursor: pointer; transition: background .15s ease; }
+tbody tr.fx-empty { cursor: default; }
+tbody tr.fx-empty:hover { background: none; }
+.fx-empty td { text-align: center; color: var(--text-muted); padding: 18px 12px; }
+.fx-err td { color: var(--red); }
+tr.active-row td:first-child { box-shadow: inset 3px 0 0 var(--green); }
+.st { font-weight: 700; }
+.st-live { color: var(--green); }
+.st-upcoming { color: var(--yellow); }
+.st-finished { color: var(--text-muted); }
+.st-sub { display: block; font-size: 10px; font-weight: 400; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+
+/* Mulling চালু আছে কিনা বোঝা যায় */
+.btns button.submit.on { background: var(--green); box-shadow: 0 0 0 1px var(--green); }
+.mulling-btn.on::after { content: " • ON"; font-weight: 700; }
+
+/* ============================================================
+   Smoothness — layout একই, শুধু রেন্ডার/স্ক্রল মসৃণ
+   ============================================================ */
+.viewport { contain: layout paint; }
+.table-container, .terminal { overscroll-behavior: contain; }
+.table-container { scroll-behavior: smooth; }
+.score, .over, .overno, .bar span, .legend b, .fx-meta { font-variant-numeric: tabular-nums; }
+.ball { will-change: transform; }
+.match-teams, .score, .over { transition: color .2s ease; }
+.od { transition: background-color .12s ease, color .12s ease; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; scroll-behavior: auto !important; }
+}
+
 @media (max-width: 1100px) {
   html, body { height: auto; }
   body { display: block; overflow: auto; }
