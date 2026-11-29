@@ -33,23 +33,19 @@ from melbet_engine import MelbetEngine
 from delivery_worker import DeliveryWorker
 from batsman_worker import BatsmanWorker
 from wicket_worker import WicketWorker
+from odds_cache import odds_cache          # ✅ NEW: odds prefetcher
 
 
 # ============================================================
 #  🔍 TEMP DEBUG: Entity raw payload logger
-#  ------------------------------------------------------------
-#  entity_raw.log-এ প্রতিটি message "[tag] {json}" লাইনে সেভ হবে।
-#  ডেটা সংগ্রহ শেষ হলে এই ব্লক + call site দুটোই মুছে দেবেন।
-#  বন্ধ করতে: .env-এ ENTITY_RAW_LOG=0 সেট করুন।
 # ============================================================
 ENTITY_RAW_LOG = os.getenv("ENTITY_RAW_LOG", "1").lower() in ("1", "true", "yes", "on")
 _RAW_LOG_PATH = Path(__file__).resolve().parent / "entity_raw.log"
-_RAW_LOG_MAX_BYTES = 25 * 1024 * 1024  # 25 MB cap — নিরাপত্তার জন্য
+_RAW_LOG_MAX_BYTES = 25 * 1024 * 1024
 _RAW_LOG_COUNT = 0
 
 
 def _classify_raw_for_log(p: dict) -> str:
-    """Log line-এ [tag] যোগ করার জন্য — grep সহজ করতে।"""
     rd = p.get("response") if isinstance(p.get("response"), dict) else {}
     be = rd.get("ball_event")
     if be:
@@ -79,13 +75,12 @@ def _classify_raw_for_log(p: dict) -> str:
 
 
 def _log_entity_raw(p: dict):
-    """Raw payload ফাইলে লিখে রাখে। Safe — exception হলে ফেটে যাবে না।"""
     global _RAW_LOG_COUNT
     if not ENTITY_RAW_LOG:
         return
     try:
         if _RAW_LOG_PATH.exists() and _RAW_LOG_PATH.stat().st_size > _RAW_LOG_MAX_BYTES:
-            return  # cap-এ পৌঁছেছে, আর লিখছে না
+            return
         tag = _classify_raw_for_log(p)
         line = f"[{tag}] " + json.dumps(p, ensure_ascii=False) + "\n"
         with _RAW_LOG_PATH.open("a", encoding="utf-8") as f:
@@ -119,6 +114,7 @@ async def lifespan(_app: FastAPI):
     if entity_push_task is not None and not entity_push_task.done():
         entity_push_task.cancel()
         await asyncio.gather(entity_push_task, return_exceptions=True)
+    odds_cache.stop_all()                          # ✅ stop all prefetchers
     for kind, wc in list(worker_ctxs.items()):
         try:
             await wc.close()
@@ -280,6 +276,13 @@ def _reset_main_state():
     global current_match_id, active_entity_match_id, verified_match_url
     global preview_entity_match_id, _last_seen_entity_mid
     global worker_delivery, worker_batsman, worker_wicket
+
+    # ✅ Stop prefetcher for outgoing match
+    if current_match_id:
+        try:
+            odds_cache.stop(current_match_id)
+        except Exception:
+            pass
 
     ctx = None
     page = None
@@ -464,7 +467,6 @@ def _guard_payload() -> dict:
 
 
 def fetch_entity_fixtures(status: str) -> list:
-    """Entity REST — best effort. Free token-এ খালি আসতে পারে, চিন্তা নেই।"""
     q = urlencode({"token": ENTITY_API_TOKEN, "status": status,
                    "per_page": 50, "paged": 1})
     req = URLRequest(f"{ENTITY_REST_BASE}/matches?{q}",
@@ -506,7 +508,6 @@ def fetch_entity_fixtures(status: str) -> list:
 
 
 async def _prefetch_fixtures():
-    """Best-effort — REST fail করলেও crash করবে না। Push cache পরে ভরে দেবে।"""
     if not (ENTITY_API_TOKEN and ENTITY_REST_BASE):
         print("[prefetch] skipped (no REST token/base)")
         return
@@ -620,7 +621,7 @@ async def _handle_entity_message(payload: dict):
     if is_shown:
         _last_seen_entity_mid = mid
 
-    # -------- Teams (match_info > fixture cache) --------
+    # -------- Teams --------
     teams_changed = False
     if mi:
         ta = mi.get("teama") if isinstance(mi.get("teama"), dict) else {}
@@ -730,7 +731,6 @@ async def entity_push_listener():
                     if not isinstance(p, dict):
                         continue
 
-                    # 🔍 TEMP DEBUG — entity_raw.log-এ সেভ
                     _log_entity_raw(p)
 
                     entity_push_state["messages"] += 1
@@ -770,6 +770,15 @@ class VerifyRequest(BaseModel):
 
 class MullingRequest(BaseModel):
     enabled: bool
+
+class UrlRequest(BaseModel):
+    url: str = ""
+
+class PreviewRequest(BaseModel):
+    entity_match_id: str = ""
+
+class BatsmanBetRequest(BaseModel):
+    striker_name: str = ""
 
 
 # ============================================================
@@ -919,18 +928,14 @@ async def do_unlock():
     preview_entity_match_id = None
     _last_seen_entity_mid = None
     armed_workers.clear()
+
+    # ✅ stop prefetcher
+    odds_cache.stop_all()
+
     await manager.broadcast({"type": "unlocked"})
     for k in ("delivery", "batsman", "wicket"):
         await manager.broadcast({"type": "mulling_status", "worker": k, "enabled": False})
     return {"status": "success"}
-
-
-class UrlRequest(BaseModel):
-    url: str = ""
-
-
-class PreviewRequest(BaseModel):
-    entity_match_id: str = ""
 
 
 @app.post("/api/parse-match-url")
@@ -997,6 +1002,16 @@ async def verify_match_url(data: VerifyRequest):
     active_entity_match_id = data.entity_match_id
     preview_entity_match_id = None
     verified_match_url = data.url.strip()
+
+    # ✅ CDP warm-up — প্রথম bet-এ ~10-25ms বাঁচবে
+    try:
+        await page.evaluate("1+1")
+    except Exception:
+        pass
+
+    # ✅ Start odds prefetcher for this match
+    odds_cache.stop_all()                            # safety cleanup
+    odds_cache.start(current_match_id, engine)       # background refresh loop
 
     fixture = entity_fixture_cache.get(active_entity_match_id, {})
     teams = fixture.get("title") or data.title or "-- vs --"
@@ -1116,6 +1131,8 @@ async def reset_browser():
     except Exception:
         pass
     _reset_main_state()
+    # ✅ _reset_main_state already stops prefetcher, but stop_all is safer
+    odds_cache.stop_all()
     if pw is not None:
         try:
             await pw.stop()
@@ -1149,6 +1166,7 @@ async def get_status():
         "armed_workers": sorted(armed_workers),
         "kill_switch": guard.killed,
         "entity_push": dict(entity_push_state),
+        "odds_cache_ready": odds_cache.is_ready(current_match_id) if current_match_id else False,  # ✅
     }
 
 
@@ -1166,12 +1184,12 @@ async def debug_entity():
         "known_matches": list(entity_last_state.keys()),
         "cached_fixtures": {k: v.get("title") for k, v in entity_fixture_cache.items()},
         "recent_messages": list(_entity_debug_log),
+        "odds_cache_ready": odds_cache.is_ready(current_match_id) if current_match_id else False,  # ✅
     }
 
 
 @app.get("/api/debug/entity/raw-info")
 async def debug_entity_raw_info():
-    """entity_raw.log-এর স্ট্যাটাস — কত MB হয়েছে, কত message সেভ হয়েছে।"""
     exists = _RAW_LOG_PATH.exists()
     size = _RAW_LOG_PATH.stat().st_size if exists else 0
     return {
@@ -1216,7 +1234,6 @@ async def guard_resume():
 # ============================================================
 @app.get("/api/fixtures")
 async def get_fixtures():
-    """Push cache প্রথমে; REST best-effort (free token-এ খালি এলেও সমস্যা নেই)।"""
     by_id = dict(entity_fixture_cache)
 
     if ENTITY_API_TOKEN and ENTITY_REST_BASE:
@@ -1304,10 +1321,6 @@ async def bet_delivery():
         return {"status": "error", "message": "Worker not ready"}
     _spawn(worker_delivery.on_dot_ball(over_num=3, ball_num=5))
     return {"status": "success", "message": "Delivery bet fired"}
-
-
-class BatsmanBetRequest(BaseModel):
-    striker_name: str = ""
 
 
 @app.post("/api/bet/batsman")
