@@ -266,13 +266,18 @@ tbody tr.selected { background: rgba(23,240,224,.12); }
   overflow: hidden;
 }
 .latency canvas {
-  width: 90px !important; height: 90px !important;
+  width: 130px !important; height: 130px !important;
   flex: none; max-width: 100%; display: block;
 }
+
+.right-sidebar > div:nth-child(3) { grid-column: 2; grid-row: 3; min-height: 215px; }
+
 .legend { display: flex; gap: 15px; font-size: 11px; flex: none; }
 .legend > div { display: flex; align-items: center; gap: 5px; }
 .legend span { display: inline-block; width: 10px; height: 10px; border-radius: 50%; }
 .legend b { font-size: 10px; }
+
+.legend b { display: none; }
 
 #activeBtn {
   margin-left: auto;
