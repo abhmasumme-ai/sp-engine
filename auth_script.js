@@ -18,7 +18,6 @@ const MAX_LOG = 300;
 const MAX_MS = 1000;
 const RECONNECT_MS = 3000;
 const RECONNECT_JITTER = 0.6;
-const SETTINGS_KEY = "cricketPanelSettings";
 const FALLBACK_QUIET_MS = 8000;
 const FIXTURE_POLL_MS = 15000;
 const BASELINE_RETRY_MS = 3000;
@@ -29,17 +28,12 @@ const PING_INTERVAL_MS = 30000;
 const MAX_CACHED_MATCHES = 100;
 const OVER_DONE_DELAY_MS = 2000;
 
-/* ============================================================
-   AUTH (client-side demo — production: replace with server auth)
-   ============================================================ */
+/* AUTH */
 const AUTH_ENABLED = true;
 const AUTH_KEY = "sp-engine-auth";
 const AUTH_USER = "admin";
 const AUTH_PASS = "admin"; // ⚠️ পরিবর্তন করুন
 
-/* ============================================================
-   HELPERS
-   ============================================================ */
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({
   "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;",
@@ -55,28 +49,16 @@ const EL = {
   barOdds: $("barOdds"), barOddsTxt: $("barOddsTxt"),
 };
 
-/* ============================================================
-   STATE
-   ============================================================ */
 const S = {
-  started: false, ws: null, ping: null, reconnect: null,
-  prevMs: null, label: "", matchKey: "", active: false, auto: false, idle: true,
-  fmt: "", cur: null, isFreeHitNext: false,
-  oversOverride: OVERS_OVERRIDE,
+  started: false, ws: null, ping: null, reconnect: null, reconnectDelay: RECONNECT_MS,
+  label: "", matchKey: "", active: false, auto: false, idle: true,
+  fmt: "", cur: null, isFreeHitNext: false, oversOverride: OVERS_OVERRIDE,
   pendingKey: "", pendingLabel: "", pendingFmt: "",
-  // from 1st script
-  detectedMelbetId: null,
-  selectedEntityId: null,
-  selectedFormat: null,
-  selectedFixture: null,
-  activeEntityId: null,
-  lockedMelbetId: null,
-  isLocked: false,
-  isVerified: false,
-  guardKilled: false,
+  detectedMelbetId: null, selectedEntityId: null, selectedFormat: null, selectedFixture: null,
+  activeEntityId: null, lockedMelbetId: null,
+  isLocked: false, isVerified: false, guardKilled: false,
   mulling: { delivery: false, batsman: false, wicket: false },
   workerLaunched: { delivery: false, batsman: false, wicket: false },
-  lastEventAt: 0,
 };
 
 let _evSeq = 0;
@@ -86,7 +68,7 @@ let _refreshTimer = null;
 const _dec = new TextDecoder();
 
 /* ============================================================
-   LOGGING
+   LOG
    ============================================================ */
 function log(msg, err) {
   const t = EL.terminal;
@@ -102,9 +84,6 @@ function log(msg, err) {
 }
 function matchLabel() { return S.label || "match"; }
 
-/* ============================================================
-   FIELD ERRORS
-   ============================================================ */
 function setErr(id, msg) {
   const el = $(id);
   if (!el) return;
@@ -112,9 +91,6 @@ function setErr(id, msg) {
   else { el.hidden = true; el.textContent = ""; }
 }
 
-/* ============================================================
-   PILLS
-   ============================================================ */
 function setPill(name, state, label) {
   const el = $(`pill${name}`);
   if (!el) return;
@@ -122,9 +98,6 @@ function setPill(name, state, label) {
   el.textContent = label;
 }
 
-/* ============================================================
-   BUSY BUTTONS
-   ============================================================ */
 async function withBusy(btn, fn) {
   if (!btn || btn.dataset.busy === "1") return;
   btn.dataset.busy = "1";
@@ -134,9 +107,6 @@ async function withBusy(btn, fn) {
   finally { btn.dataset.busy = ""; btn.disabled = prev; }
 }
 
-/* ============================================================
-   CONFIRM MODAL
-   ============================================================ */
 function confirmDialog(title, msg, danger = true) {
   return new Promise(resolve => {
     const modal = $("modal");
@@ -161,7 +131,7 @@ function confirmDialog(title, msg, danger = true) {
 }
 
 /* ============================================================
-   FETCH HELPERS
+   FETCH
    ============================================================ */
 async function _fetchJson(url, opts) {
   const ctrl = new AbortController();
@@ -178,10 +148,8 @@ async function postApi(path, body) {
   const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
   try {
     const res = await fetch(`${API_BASE}${path}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body || {}),
-      signal: ctrl.signal,
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body || {}), signal: ctrl.signal,
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return performance.now() - t0;
@@ -192,10 +160,8 @@ async function postJson(path, body) {
   const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
   try {
     const res = await fetch(`${API_BASE}${path}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body || {}),
-      signal: ctrl.signal,
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body || {}), signal: ctrl.signal,
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return await res.json();
@@ -220,7 +186,7 @@ function setBar(id, ms) {
 }
 
 /* ============================================================
-   LATENCY PIE (Chart.js)
+   LATENCY PIE
    ============================================================ */
 const GREY = "#555";
 let chart = null;
@@ -250,10 +216,7 @@ function _pieRenderNow() {
   const b = Math.min(Math.max(0, _pieData.b), MAX_MS) || 1;
   setPie([r, b], ["#ff2a2a", "#17f0e0"]);
 }
-function _pieScheduleRaf() {
-  if (_pieRaf) return;
-  _pieRaf = requestAnimationFrame(_pieRenderNow);
-}
+function _pieScheduleRaf() { if (!_pieRaf) _pieRaf = requestAnimationFrame(_pieRenderNow); }
 function pieOnFast(r, b) {
   _pieData.r = Math.max(0, r);
   _pieData.b = Math.max(0, b);
@@ -264,7 +227,7 @@ function pieOnFast(r, b) {
 }
 
 /* ============================================================
-   RINGS (Indicator)
+   RINGS
    ============================================================ */
 const RINGS = [
   {key:"0.5 over",      label:"0.5 OVER",   color:"#e5102a", n:5, hl:"background:#bdbdf0;color:#000"},
@@ -276,19 +239,17 @@ const RINGS = [
 ];
 const RING_STATE = {};
 function initRings() {
-  const container = $("rings");
-  if (!container) return;
-  container.innerHTML = "";
+  const c = $("rings");
+  if (!c) return;
+  c.innerHTML = "";
   RINGS.forEach(r => {
     RING_STATE[r.key] = r.n;
     const b = document.createElement("button");
-    b.type = "button";
-    b.className = "ring";
-    b.dataset.key = r.key;
-    b.dataset.color = r.color;
+    b.type = "button"; b.className = "ring";
+    b.dataset.key = r.key; b.dataset.color = r.color;
     b.innerHTML = `${r.label}<svg viewBox="0 0 110 110"><circle cx="55" cy="55" r="38" fill="none" stroke="${r.color}" stroke-width="16" stroke-dasharray="190 50" transform="rotate(-30 55 55)"/><text x="55" y="65" text-anchor="middle">${r.n}</text></svg>`;
     b.onclick = () => clickRingAction(r);
-    container.appendChild(b);
+    c.appendChild(b);
   });
 }
 function bumpRingByKey(key) {
@@ -304,14 +265,14 @@ function bumpRingByKey(key) {
 }
 function bumpRingLegacy(betType) {
   const norm = String(betType || "").toLowerCase().trim();
-  const mapping = {
+  const map = {
     "0.5 over": "0.5 over", "0.5 under": "0.5 under",
     "wicket": "wicket in fall", "wicket in fall": "wicket in fall",
     "2/3 over": "2 run over", "2 run over": "2 run over",
     "4/6 over": "4 run over", "4 run over": "4 run over",
     "batsman": "batsman under", "batsman under": "batsman under",
   };
-  bumpRingByKey(mapping[norm] || norm);
+  bumpRingByKey(map[norm] || norm);
 }
 async function clickRingAction(r) {
   try {
@@ -335,8 +296,7 @@ function paintBall(info) {
   el.dataset.k = k;
   S.cur = info;
   el.style.animation = "none";
-  el.style.background = "";
-  el.style.color = "";
+  el.style.background = ""; el.style.color = "";
   if (info.idle) {
     el.className = "ball idle";
     el.innerHTML = `<span>Ball<i>.</i><i>.</i><i>.</i><i>.</i></span>`;
@@ -349,7 +309,7 @@ function paintBall(info) {
 }
 
 /* ============================================================
-   EVENT CLASSIFIER
+   EVENT CLASSIFY
    ============================================================ */
 const DISMISS_RE = /^(bowled|lbw|caught|c ?& ?b|caught behind|caught and bowled|run ?out|stumped?|hit ?wicket|retired|handled|obstruct|timed ?out|hit the ball twice)/i;
 const CHECK_RE = /\b(check|checking|review|third[\s_-]?umpire|tv[\s_-]?umpire|refer|soft[\s_-]?signal)\b/i;
@@ -361,15 +321,12 @@ function wicketLabel(t) {
   if (s === "C & B" || s === "C AND B") return "CAUGHT & BOWLED";
   return s;
 }
-
 function classifyEvent(ev) {
   const low = ev.toLowerCase().trim();
   if (/^ball\b/i.test(low) && /\b(chalu|start|chalo|shuru|shuro)\b/i.test(low)) return { idle: true };
   const isCheck = CHECK_RE.test(low);
-  if (/^confirm(ing)?\b|^checking\b/i.test(low))
-    return { text: "Confirming", kind: "raw", isCheck: true };
-  if (/^no[\s_-]?ball|^nb\b/.test(low))
-    return { text: "NB", kind: isCheck ? "noball-check" : "noball", isCheck };
+  if (/^confirm(ing)?\b|^checking\b/i.test(low)) return { text: "Confirming", kind: "raw", isCheck: true };
+  if (/^no[\s_-]?ball|^nb\b/.test(low)) return { text: "NB", kind: isCheck ? "noball-check" : "noball", isCheck };
   if (DISMISS_RE.test(low) || /^(wicket|out|w)[.!]*$/.test(low))
     return { text: "W", kind: isCheck ? "wicket-check" : "wicket", sub: isCheck ? "" : wicketLabel(ev), isCheck };
   if (/^four/.test(low) || /^4(?:\s+(?:runs?))?[.!]*$/.test(low)) return { text: "4", kind: "four" };
@@ -382,7 +339,6 @@ function classifyEvent(ev) {
   if (num) return { text: num[1], kind: "raw" };
   return { text: ev, kind: "raw" };
 }
-
 function resultFromEvent(low, ev) {
   if (/^(dot|0)( ball)?[.!]*$/.test(low)) return { legal: true, info: { text: "0", kind: "dot" } };
   const num = /^(\d+)(?:\s+(?:runs?))?[.!]*$/.exec(low);
@@ -415,12 +371,12 @@ function resultFromEvent(low, ev) {
 function dotEntry(info, legal) {
   let t = info.chipText || info.text, c = "r";
   switch (info.kind) {
-    case "wicket":  t = info.chipText || "W"; c = "w"; break;
-    case "six":     t = "6"; c = "s"; break;
-    case "four":    t = "4"; c = "f"; break;
-    case "noball":  t = "NB"; c = "x"; break;
-    case "wide":    t = "WD"; c = "x"; break;
-    case "dot":     t = "0"; c = "d"; break;
+    case "wicket": t = info.chipText || "W"; c = "w"; break;
+    case "six":    t = "6"; c = "s"; break;
+    case "four":   t = "4"; c = "f"; break;
+    case "noball": t = "NB"; c = "x"; break;
+    case "wide":   t = "WD"; c = "x"; break;
+    case "dot":    t = "0"; c = "d"; break;
     case "raw": if (String(info.text) === "0") { t = "0"; c = "d"; } break;
   }
   return { t, c, legal };
@@ -462,7 +418,7 @@ function renderDots(key) {
 }
 
 /* ============================================================
-   OVERS HELPERS
+   OVERS
    ============================================================ */
 function normOv(ov) {
   const [o, b] = String(ov).split(".");
@@ -478,11 +434,7 @@ const ovVal = ov => {
 /* ============================================================
    PER-MATCH STATE
    ============================================================ */
-const TEAMS = {};
-const STATUS = {};
-const START = {};
-const MS = {};
-
+const TEAMS = {}; const STATUS = {}; const START = {}; const MS = {};
 function ms(key) {
   return (MS[key] ||= {
     runs: 0, wk: 0, ov: "0.0", bat: null,
@@ -491,15 +443,14 @@ function ms(key) {
     timers: [], overNo: 0, dots: [], dotsOver: null, order: null,
     toss: "", result: "", sum: [], brk: "",
     day: null, session: null, dayLine: "", rawState: "", maxOv: 0,
-    _dismissTimer: null, lastOverendId: null, lastOverendNum: 0, inn: null,
+    _dismissTimer: null, lastOverendId: null, lastOverendNum: 0, inn: null, batName: "",
   });
 }
-
 const STATUS_VIEW = {
   started:     ["LIVE",     "var(--green)"],
   not_started: ["UPCOMING", "var(--yellow)"],
   completed:   ["FINISHED", "var(--text-muted)"],
-  cancelled:   ["CANCELLED", "var(--red)"]
+  cancelled:   ["CANCELLED","var(--red)"]
 };
 const statusView = s => STATUS_VIEW[s] || [String(s || "-").toUpperCase(), "var(--cyan)"];
 const isLiveKey = key => !STATUS[key] || STATUS[key] === "started";
@@ -511,7 +462,6 @@ function normStatus(s) {
   if (["4", "cancelled", "canceled", "abandoned", "no result"].includes(s)) return "cancelled";
   return "not_started";
 }
-
 function fmtStart(v) {
   const n = Number(v);
   if (!n) return String(v);
@@ -520,7 +470,7 @@ function fmtStart(v) {
 }
 
 /* ============================================================
-   BREAKS (play-state)
+   BREAKS
    ============================================================ */
 const BREAKS = [
   { re: /innings break/, label: "INNINGS BREAK" },
@@ -535,7 +485,6 @@ const BREAKS = [
   { re: /delay|interrupt|suspend/, label: "PLAY DELAYED" }
 ];
 const isTest = () => /test|first[\s-]?class/i.test(S.fmt || "");
-
 function breakLabel(txt, st) {
   for (const b of BREAKS) {
     if (!b.re.test(txt)) continue;
@@ -544,23 +493,19 @@ function breakLabel(txt, st) {
   }
   return "";
 }
-
 function applyPlayState(m, key) {
   const st = ms(key);
-  const dayN = Number(m.day);
-  if (dayN > 0) st.day = dayN;
-  const sesN = Number(m.session);
-  if (sesN > 0) st.session = sesN;
+  const dayN = Number(m.day); if (dayN > 0) st.day = dayN;
+  const sesN = Number(m.session); if (sesN > 0) st.session = sesN;
   if (st.day !== null) st.dayLine = `Day ${st.day}${st.session === null ? "" : ` · Session ${st.session}`}`;
-  const sig = String(m.game || "");
-  if (!sig) return;
+  const sig = String(m.game || ""); if (!sig) return;
   if (sig !== st.rawState) { st.rawState = sig; log(`# play state: ${esc(sig)}`); }
   const brk = breakLabel(sig.toLowerCase().replace(/[_-]+/g, " "), st);
   st.brk = (brk && Date.now() - st.lastBallAt < 10000) ? "" : brk;
 }
 
 /* ============================================================
-   MATCH DISPLAY
+   DISPLAY
    ============================================================ */
 function maxOvers() {
   if (S.oversOverride > 0) return S.oversOverride;
@@ -571,7 +516,6 @@ function maxOvers() {
   if (/ONE[\s_-]?DAY|ODI/i.test(S.fmt)) return 50;
   return 0;
 }
-
 function ballView(key) {
   const st = ms(key);
   if (st.result) return { text: st.result, kind: "msg" };
@@ -588,7 +532,6 @@ function ballView(key) {
   if (!st.has && st.toss) return { text: st.toss, kind: "msg" };
   return { text: "--", kind: "msg" };
 }
-
 function renderBall(key) {
   if (!S.matchKey || key !== S.matchKey) return;
   paintBall(ballView(key));
@@ -608,7 +551,6 @@ function resetBall() {
   }
   setBallIdle();
 }
-
 function showStatus(key) {
   if (key !== S.matchKey) return;
   const st = ms(key);
@@ -623,7 +565,6 @@ function showStatus(key) {
   }
   renderBall(key);
 }
-
 function renderLive(key) {
   const st = ms(key);
   const teams = TEAMS[key] || {};
@@ -647,14 +588,12 @@ function renderLive(key) {
     else EL.overTxt.textContent = "-- OVER";
   }
 }
-
 function resetViewport() {
   if (EL.score) EL.score.textContent = "0-0";
   if (EL.overTxt) EL.overTxt.textContent = "0.0 OVER";
   if (EL.team) EL.team.textContent = "--";
   if (EL.status) EL.status.innerHTML = "";
 }
-
 function blankViewport() {
   if (EL.score) EL.score.textContent = "--";
   if (EL.overTxt) EL.overTxt.textContent = "-- OVER";
@@ -697,28 +636,17 @@ function normalizeMatches(result) {
     }
   }));
 }
-
 function scheduleFixtureRefresh() {
   if (_refreshTimer) return;
-  _refreshTimer = setTimeout(() => {
-    _refreshTimer = null;
-    loadFixtures(true);
-  }, 500);
+  _refreshTimer = setTimeout(() => { _refreshTimer = null; loadFixtures(true); }, 500);
 }
-
 async function loadFixtures(quiet) {
   const endpoints = ["/api/fixtures", "/api/matches"];
   let result = null, lastErr = null;
   for (const ep of endpoints) {
-    try {
-      result = await _fetchJson(`${API_BASE}${ep}`);
-      break;
-    } catch (err) {
-      lastErr = err;
-      if (!String(err.message).includes("404")) break;
-    }
+    try { result = await _fetchJson(`${API_BASE}${ep}`); break; }
+    catch (err) { lastErr = err; if (!String(err.message).includes("404")) break; }
   }
-
   let matches = [];
   if (result) matches = normalizeMatches(result);
 
@@ -727,7 +655,6 @@ async function loadFixtures(quiet) {
     const k = String(p.key);
     if (!knownKeys.has(k)) { matches.push(p); knownKeys.add(k); }
   }
-
   if (matches.length > 0) {
     const keys = matches.map(m => String(m.key || m.id || "")).join(",");
     if (keys !== _lastFixtureKeys) {
@@ -739,21 +666,14 @@ async function loadFixtures(quiet) {
     _evictMatchCaches(matches);
   } else if (!_warnedEmpty) {
     _warnedEmpty = true;
-    if (!result) {
-      log(`# ❌ No /api/fixtures or /api/matches (last: ${esc(String(lastErr?.message || "unknown"))}). Waiting for push...`, true);
-    } else {
-      log("# ⚠️ Backend returned 0 matches. Check backend exchange API calls.", true);
-    }
-    if (EL.fixture) {
-      EL.fixture.innerHTML = '<tr><td colspan="4" style="text-align:center;color:var(--red)">No matches yet — waiting for data...</td></tr>';
-    }
+    if (!result) log(`# ❌ No /api/fixtures or /api/matches (last: ${esc(String(lastErr?.message || "unknown"))}).`, true);
+    else log("# ⚠️ Backend returned 0 matches.", true);
+    if (EL.fixture) EL.fixture.innerHTML = '<tr><td colspan="4" style="text-align:center;color:var(--red)">No matches yet — waiting for data...</td></tr>';
   }
 }
-
 function _evictMatchCaches(matches) {
   const keep = new Set(matches.map(m => String(m.key || m.id || "")));
-  keep.add(S.matchKey);
-  keep.add(S.pendingKey);
+  keep.add(S.matchKey); keep.add(S.pendingKey);
   [MS, TEAMS, STATUS, START].forEach(store => {
     Object.keys(store).forEach(k => { if (!keep.has(k)) delete store[k]; });
   });
@@ -761,7 +681,6 @@ function _evictMatchCaches(matches) {
     Object.keys(MS).forEach(k => { if (k !== S.matchKey && k !== S.pendingKey) delete MS[k]; });
   }
 }
-
 function renderMatches(matches) {
   const tbody = EL.fixture;
   if (!tbody) return;
@@ -792,7 +711,6 @@ function renderMatches(matches) {
     tr.addEventListener("click", () => selectMatch(tr.dataset.key, tr.dataset.title, tr.dataset.type))
   );
 }
-
 function highlightFixtureRow(key) {
   document.querySelectorAll("#fixture tr").forEach(tr => {
     if (tr.dataset.key === key) tr.style.background = "rgba(23,240,224,.08)";
@@ -801,7 +719,7 @@ function highlightFixtureRow(key) {
 }
 
 /* ============================================================
-   MATCH SELECTION / ACTIVATION
+   MATCH SELECT / ACTIVATE
    ============================================================ */
 function selectMatch(key, title, type) {
   S.pendingKey = key;
@@ -810,64 +728,38 @@ function selectMatch(key, title, type) {
   S.selectedEntityId = key;
   S.selectedFormat = type || "";
   S.selectedFixture = { title, format: type, status: STATUS[key] || "" };
-
-  // Entity key-এ fixture key বসবে
   if ($("entityKey")) $("entityKey").value = key;
   if ($("type")) $("type").value = type || "";
   setErr("errEntityKey", "");
-
   if (S.matchKey === key && S.active) {
-    log(`Selected: ${esc(title)} (already active)`);
-    highlightFixtureRow(key);
-    return;
+    log(`Selected: ${esc(title)} (already active)`); highlightFixtureRow(key); return;
   }
-  S.matchKey = "";
-  S.label = "";
-  S.fmt = "";
-  S.active = false;
-  setActive(false);
-  sendWatch();
-  resetBall();
-  blankViewport();
+  S.matchKey = ""; S.label = ""; S.fmt = ""; S.active = false;
+  setActive(false); sendWatch(); resetBall(); blankViewport();
   log(`Selected: ${esc(title)} — click ACTIVE to load`);
   highlightFixtureRow(key);
 }
-
 function activateMatch() {
-  if (!S.pendingKey) {
-    log("# Select a match from Fixture first", true);
-    return;
-  }
-  if (S.active && S.matchKey === S.pendingKey) {
-    log("# Already active for this match");
-    return;
-  }
-  S.matchKey = S.pendingKey;
-  S.label = S.pendingLabel;
-  S.fmt = S.pendingFmt;
+  if (!S.pendingKey) { log("# Select a match from Fixture first", true); return; }
+  if (S.active && S.matchKey === S.pendingKey) { log("# Already active"); return; }
+  S.matchKey = S.pendingKey; S.label = S.pendingLabel; S.fmt = S.pendingFmt;
   const st = ms(S.matchKey);
-  st.dots = []; st.dotsOver = null; st.order = null; st.seen.clear();
-  st.objTs = 0; st.lastCommId = null; st.evAt = 0;
-  st.has = false; st.runs = 0; st.wk = 0; st.ov = "0.0"; st.bat = null;
-  st.result = ""; st.toss = ""; st.brk = ""; st.sum = [];
-  st.day = null; st.session = null; st.dayLine = ""; st.rawState = ""; st.maxOv = 0;
-  st.inn = null; st.batName = "";
-  st.lastOverendId = null; st.lastOverendNum = 0;
+  Object.assign(st, {
+    dots: [], dotsOver: null, order: null, objTs: 0, lastCommId: null, evAt: 0,
+    has: false, runs: 0, wk: 0, ov: "0.0", bat: null, result: "", toss: "", brk: "", sum: [],
+    day: null, session: null, dayLine: "", rawState: "", maxOv: 0, inn: null, batName: "",
+    lastOverendId: null, lastOverendNum: 0,
+  });
+  st.seen.clear();
   if (st._dismissTimer) { clearTimeout(st._dismissTimer); st._dismissTimer = null; }
   S.isFreeHitNext = false;
   if ($("matchTeams")) $("matchTeams").textContent = S.label;
-  resetBall();
-  startAll();
-  setActive(true);
-  resetViewport();
-  showStatus(S.matchKey);
-  sendWatch();
-  renderLive(S.matchKey);
+  resetBall(); startAll(); setActive(true); resetViewport();
+  showStatus(S.matchKey); sendWatch(); renderLive(S.matchKey);
   postJson("/api/preview", { entity_match_id: S.matchKey }).catch(() => {});
   fetchBaseline(S.matchKey, 0);
   log(`✅ Activated: ${esc(S.label)}`);
 }
-
 function setActive(on) {
   S.active = !!on;
   const b = $("activeBtn");
@@ -877,7 +769,7 @@ function setActive(on) {
 }
 
 /* ============================================================
-   BASELINE FETCH
+   BASELINE
    ============================================================ */
 async function fetchBaseline(key, tries) {
   tries = tries || 0;
@@ -907,106 +799,70 @@ async function fetchBaseline(key, tries) {
 }
 
 /* ============================================================
-   BALL EVENT HANDLER
+   EVENT HANDLER
    ============================================================ */
 function handleEvent(key, e) {
   if (!S.matchKey || key !== S.matchKey) return;
   const st = ms(key);
   const ev = String(e.ev || "").trim();
   if (!ev) return;
-
   if (e.innings != null && e.innings !== "") {
     const inn = String(e.innings);
     if (st.inn != null && st.inn !== inn) newInnings(st);
     st.inn = inn;
   }
-
   const info = classifyEvent(ev);
-
   if (info.idle) {
     if (st._dismissTimer) { clearTimeout(st._dismissTimer); st._dismissTimer = null; }
     st.phase = "wait"; st.cur = null; st.curOv = null; st.curBall = null; st.brk = "";
-    renderBall(key);
-    return;
+    renderBall(key); return;
   }
-
-  // Check/review events
   if (info.isCheck) {
     if (st._dismissTimer) { clearTimeout(st._dismissTimer); st._dismissTimer = null; }
-    _evSeq++;
-    st.lastBallAt = Date.now();
-    st.evAt = Date.now();
-    st.brk = "";
+    _evSeq++; st.lastBallAt = Date.now(); st.evAt = Date.now(); st.brk = "";
     const rawOv = e.over != null ? String(e.over) : "";
     const ballRef = e.ball != null ? e.ball : e.xball;
     const ovIdx = parseInt(rawOv, 10);
-    const ballNo = rawOv.includes(".")
-      ? parseInt(rawOv.split(".")[1], 10)
-      : (ballRef != null ? parseInt(ballRef, 10) : NaN);
-    st.phase = "result";
-    st.cur = { text: info.text, kind: info.kind };
+    const ballNo = rawOv.includes(".") ? parseInt(rawOv.split(".")[1], 10) : (ballRef != null ? parseInt(ballRef, 10) : NaN);
+    st.phase = "result"; st.cur = { text: info.text, kind: info.kind };
     st.curOv = !isNaN(ovIdx) ? ovIdx : null;
     st.curBall = !isNaN(ballNo) ? ballNo : null;
-    paintBall(st.cur);
-    return;
+    paintBall(st.cur); return;
   }
-
-  // Wicket
   if (info.kind === "wicket") {
     if (st.cur && st.cur.kind === "wicket" && info.sub) {
       if (st._dismissTimer) { clearTimeout(st._dismissTimer); st._dismissTimer = null; }
-      _evSeq++;
-      st.cur = { text: info.sub, kind: "raw" };
-      renderBall(key);
-      return;
+      _evSeq++; st.cur = { text: info.sub, kind: "raw" }; renderBall(key); return;
     }
-    _evSeq++;
-    st.lastBallAt = Date.now();
-    st.evAt = Date.now();
-    st.brk = "";
+    _evSeq++; st.lastBallAt = Date.now(); st.evAt = Date.now(); st.brk = "";
     const rawOv = e.over != null ? String(e.over) : "";
     const ballRef = e.ball != null ? e.ball : e.xball;
     addWicketToChip(st, rawOv, ballRef, e.code, e.xball);
-    st.phase = "result";
-    st.cur = { text: "W", kind: "wicket" };
+    st.phase = "result"; st.cur = { text: "W", kind: "wicket" };
     const ovIdx = parseInt(rawOv, 10);
-    const ballNo = rawOv.includes(".")
-      ? parseInt(rawOv.split(".")[1], 10)
-      : (ballRef != null ? parseInt(ballRef, 10) : NaN);
+    const ballNo = rawOv.includes(".") ? parseInt(rawOv.split(".")[1], 10) : (ballRef != null ? parseInt(ballRef, 10) : NaN);
     st.curOv = !isNaN(ovIdx) ? ovIdx : null;
     st.curBall = !isNaN(ballNo) ? ballNo : null;
     if (e.batsman_out) log(`# out: <b>${esc(e.batsman_out)}</b>${e.bowler ? ` (b ${esc(e.bowler)})` : ""}`);
-    renderBall(key);
-    scheduleOverDone(key, st, st.curOv);
+    renderBall(key); scheduleOverDone(key, st, st.curOv);
     if (info.sub) {
       if (st._dismissTimer) clearTimeout(st._dismissTimer);
       const sub = info.sub;
       st._dismissTimer = setTimeout(() => {
         st._dismissTimer = null;
-        if (st.cur && st.cur.kind === "wicket") {
-          _evSeq++;
-          st.cur = { text: sub, kind: "raw" };
-          renderBall(key);
-        }
+        if (st.cur && st.cur.kind === "wicket") { _evSeq++; st.cur = { text: sub, kind: "raw" }; renderBall(key); }
       }, WICKET_HOLD_MS);
     }
     return;
   }
-
   if (st._dismissTimer) { clearTimeout(st._dismissTimer); st._dismissTimer = null; }
-  _evSeq++;
-  st.lastBallAt = Date.now();
-  st.evAt = Date.now();
-  st.brk = "";
-
+  _evSeq++; st.lastBallAt = Date.now(); st.evAt = Date.now(); st.brk = "";
   const rawOv = e.over != null ? String(e.over) : "";
   const ballRef = e.ball != null ? e.ball : e.xball;
   const low = ev.toLowerCase();
   const parsed = resultFromEvent(low, ev);
   let ovIdx = parseInt(rawOv, 10);
-  let ballNo = rawOv.includes(".")
-    ? parseInt(rawOv.split(".")[1], 10)
-    : (ballRef != null ? parseInt(ballRef, 10) : NaN);
+  let ballNo = rawOv.includes(".") ? parseInt(rawOv.split(".")[1], 10) : (ballRef != null ? parseInt(ballRef, 10) : NaN);
   if (isNaN(ovIdx) && st.dotsOver != null) ovIdx = Number(st.dotsOver);
   if (isNaN(ovIdx) && st.ov) ovIdx = Math.floor(ovVal(st.ov) / 6);
   if (isNaN(ballNo)) {
@@ -1014,29 +870,21 @@ function handleEvent(key, e) {
     ballNo = legalCount + (parsed && parsed.legal ? 1 : 0);
     if (ballNo < 1) ballNo = 1;
   }
-
   if (parsed && !isNaN(ovIdx) && !isNaN(ballNo)) {
     if (st.dotsOver == null || ovIdx > st.dotsOver) { st.dots = []; st.dotsOver = ovIdx; }
     if (ovIdx === st.dotsOver) {
       const dotId = makeDotId(ovIdx, ballNo, parsed.legal, e.code || ev, e.xball);
       const existing = st.dots.findIndex(d => d.id === dotId);
       const entry = { id: dotId, ballNo, xball: e.xball, ...dotEntry(parsed.info, parsed.legal) };
-      if (existing >= 0 && st.dots[existing].c === "w" && parsed.info.kind !== "wicket") {
-        log(`# wicket protected at ${esc(rawOv)}`);
-      } else {
-        insertDot(st, entry);
-      }
+      if (existing >= 0 && st.dots[existing].c === "w" && parsed.info.kind !== "wicket") log(`# wicket protected`);
+      else insertDot(st, entry);
     }
   }
-
-  st.phase = "result";
-  st.cur = { text: info.text, kind: info.kind };
+  st.phase = "result"; st.cur = { text: info.text, kind: info.kind };
   st.curOv = !isNaN(ovIdx) ? ovIdx : null;
   st.curBall = !isNaN(ballNo) ? ballNo : null;
-  renderBall(key);
-  scheduleOverDone(key, st, st.curOv);
+  renderBall(key); scheduleOverDone(key, st, st.curOv);
 }
-
 function insertDot(st, entry) {
   const idx = st.dots.findIndex(d => d.id === entry.id);
   if (idx >= 0) { st.dots[idx] = entry; return; }
@@ -1048,13 +896,11 @@ function insertDot(st, entry) {
   }
   st.dots.push(entry);
 }
-
 function addWicketToChip(st, rawOv, rawBall, code, xballNo) {
   let ovIdx = null, ballNo = null;
   if (rawOv != null && String(rawOv).includes(".")) {
-    const parts = String(rawOv).split(".");
-    ovIdx = parseInt(parts[0], 10);
-    ballNo = parseInt(parts[1], 10);
+    const p = String(rawOv).split(".");
+    ovIdx = parseInt(p[0], 10); ballNo = parseInt(p[1], 10);
   } else if (rawBall != null) {
     if (st.dotsOver != null) ovIdx = st.dotsOver;
     else if (rawOv != null && !isNaN(parseInt(rawOv, 10))) ovIdx = parseInt(rawOv, 10);
@@ -1064,11 +910,9 @@ function addWicketToChip(st, rawOv, rawBall, code, xballNo) {
   if (st.dotsOver == null || ovIdx > st.dotsOver) { st.dots = []; st.dotsOver = ovIdx; }
   if (ovIdx === st.dotsOver) {
     const dotId = makeDotId(ovIdx, ballNo, true, code || "W", xballNo);
-    const entry = { id: dotId, ballNo, xball: xballNo, ...dotEntry({ text: "W", kind: "wicket" }, true) };
-    insertDot(st, entry);
+    insertDot(st, { id: dotId, ballNo, xball: xballNo, ...dotEntry({ text: "W", kind: "wicket" }, true) });
   }
 }
-
 function scheduleOverDone(key, st, ovIdx) {
   clearBallTimers(st);
   if (ovIdx == null || ovIdx !== st.dotsOver) return;
@@ -1076,38 +920,32 @@ function scheduleOverDone(key, st, ovIdx) {
   st.timers.push(setTimeout(() => {
     if (key !== S.matchKey) return;
     if (st.dotsOver !== ovIdx || st.phase !== "result") return;
-    st.phase = "over";
-    st.overNo = ovIdx + 1;
-    renderBall(key);
+    st.phase = "over"; st.overNo = ovIdx + 1; renderBall(key);
   }, OVER_DONE_DELAY_MS));
 }
-
 function newInnings(st) {
-  st.wk = 0; st.runs = 0; st.ov = "0.0"; st.has = false;
-  st.result = ""; st.brk = "";
-  st.seen.clear(); st.dots = []; st.dotsOver = null; st.lastCommId = null;
-  st.curOv = null; st.curBall = null;
-  st.batName = ""; st.bat = null;
-  st.lastOverendId = null; st.lastOverendNum = 0;
+  Object.assign(st, {
+    wk: 0, runs: 0, ov: "0.0", has: false, result: "", brk: "",
+    dots: [], dotsOver: null, lastCommId: null, curOv: null, curBall: null,
+    batName: "", bat: null, lastOverendId: null, lastOverendNum: 0,
+  });
+  st.seen.clear();
   if (st._dismissTimer) { clearTimeout(st._dismissTimer); st._dismissTimer = null; }
   S.isFreeHitNext = false;
 }
 
 /* ============================================================
-   MATCH OBJECT (baseline)
+   MATCH OBJECT
    ============================================================ */
 function applyBat(st, m) {
   if (m.bat_side) st.bat = m.bat_side;
   if (m.bat_team) st.batName = String(m.bat_team);
 }
-
 function applySummary(key, m) {
   const st = ms(key);
-  const parts = [];
-  let last = null;
+  const parts = []; let last = null;
   ["a", "b"].forEach(side => {
-    const t = m[side];
-    if (!t || !t.sc) return;
+    const t = m[side]; if (!t || !t.sc) return;
     parts.push(`${t.name || side.toUpperCase()} ${String(t.sc).replace(/^\*/, "")}`);
     const re = /(\d+)\s*\/\s*(\d+)\s*\(\s*([\d.]+)\s*ov/gi;
     let mm, lm = null;
@@ -1116,11 +954,9 @@ function applySummary(key, m) {
   });
   st.sum = parts;
   if (last && !(m.inn > 0 && m.score)) {
-    st.runs = last.runs; st.wk = last.wk; st.ov = last.ov;
-    st.bat = last.side; st.has = true;
+    st.runs = last.runs; st.wk = last.wk; st.ov = last.ov; st.bat = last.side; st.has = true;
   }
 }
-
 function handleMatch(key, m) {
   if (!key || (m.id && String(m.id) !== key)) return;
   const st = ms(key);
@@ -1137,22 +973,17 @@ function handleMatch(key, m) {
     if (m.result !== st.result && key === S.matchKey) log(`# result: ${esc(m.result)}`);
     st.result = String(m.result);
   }
-  applySummary(key, m);
-  applyPlayState(m, key);
+  applySummary(key, m); applyPlayState(m, key);
   const inn = Number(m.inn) || 0;
   if (inn > 0 && m.score) {
     if (st.order != null && inn !== st.order) newInnings(st);
     st.order = inn;
-    st.runs = m.score.runs;
-    st.wk = m.score.wk;
-    st.ov = fmtOvers(m.score.ov);
+    st.runs = m.score.runs; st.wk = m.score.wk; st.ov = fmtOvers(m.score.ov);
     if (m.bat) st.bat = m.bat;
     st.has = true;
   }
-  showStatus(key);
-  renderLive(key);
+  showStatus(key); renderLive(key);
 }
-
 function setMatchStatus(key, s) {
   s = String(s || "").toLowerCase();
   if (!STATUS_VIEW[s] || STATUS[key] === s) return;
@@ -1180,11 +1011,9 @@ function scheduleReconnect() {
     startLiveListener();
   }, delay);
 }
-
 function sendWatch() {
   if (S.ws && S.ws.readyState === WebSocket.OPEN) S.ws.send("watch:" + (S.matchKey || ""));
 }
-
 function startLiveListener() {
   if (S.ws) { S.ws.onclose = null; try { S.ws.close(); } catch (e) {} }
   clearInterval(S.ping);
@@ -1205,13 +1034,10 @@ function startLiveListener() {
     const d = event.data;
     if (typeof d === "string") { _handleRawMessage(d); return; }
     if (d instanceof ArrayBuffer) {
-      try { _handleRawMessage(_dec.decode(d)); }
-      catch { log("# binary decode error", true); }
+      try { _handleRawMessage(_dec.decode(d)); } catch { log("# binary decode error", true); }
       return;
     }
-    if (d instanceof Blob) {
-      d.text().then(_handleRawMessage).catch(() => log("# blob decode error", true));
-    }
+    if (d instanceof Blob) { d.text().then(_handleRawMessage).catch(() => log("# blob decode error", true)); }
   };
   S.ws.onerror = () => log("# WebSocket Error", true);
   S.ws.onclose = () => {
@@ -1222,7 +1048,6 @@ function startLiveListener() {
     if (S.started) scheduleReconnect();
   };
 }
-
 function stopLiveListener() {
   clearInterval(S.ping);
   clearTimeout(S.reconnect);
@@ -1236,18 +1061,13 @@ function stopLiveListener() {
 }
 
 /* ============================================================
-   RAW MESSAGE ROUTING
+   MESSAGE ROUTING
    ============================================================ */
 function _handleRawMessage(raw) {
   if (raw === "pong") return;
   let m;
-  try { m = JSON.parse(raw); }
-  catch { log("# Data parse error", true); return; }
-
-  if (m.t === "reset") {
-    log(`# reset ${esc(String(m.from || ""))} -> ${esc(String(m.to || ""))}`);
-    return;
-  }
+  try { m = JSON.parse(raw); } catch { log("# Data parse error", true); return; }
+  if (m.t === "reset") { log(`# reset ${esc(String(m.from || ""))} -> ${esc(String(m.to || ""))}`); return; }
   if (m.t) {
     if (S.matchKey && m.id && String(m.id) !== S.matchKey) return;
     let delay = 10;
@@ -1259,7 +1079,6 @@ function _handleRawMessage(raw) {
   }
   if (m.type) { handleLegacyMessage(m); return; }
 }
-
 function updateViewport(m) {
   if (!S.matchKey) return;
   if (m.id && String(m.id) !== S.matchKey) return;
@@ -1268,7 +1087,7 @@ function updateViewport(m) {
 }
 
 /* ============================================================
-   LEGACY / BACKEND-NATIVE MESSAGES
+   LEGACY MESSAGES
    ============================================================ */
 const SCOPED_TYPES = new Set(["entity_ball_event", "match_update", "entity_snapshot", "entity_match_info", "match_info"]);
 
@@ -1279,26 +1098,19 @@ function handleLegacyMessage(m) {
     if (id && id !== S.matchKey) return;
   }
   switch (m.type) {
-
     case "match_info": {
       const payload = m.response || m.data || m;
       const hasInfo = !!(payload.match_info && Object.keys(payload.match_info).length);
       const info = hasInfo ? payload.match_info : {};
       const live = payload.live || m.live;
       const matchId = String(payload.match_id || info.match_id || m.match_id || "");
-
       if (matchId && hasInfo) {
         const statMap = { 1: "not_started", 2: "completed", 3: "started" };
         const stStr = String(info.status_str || "").toLowerCase();
         const status = statMap[info.status] || (stStr.includes("live") ? "started" : "not_started");
-
-        TEAMS[matchId] = {
-          a: info.teama?.name || TEAMS[matchId]?.a,
-          b: info.teamb?.name || TEAMS[matchId]?.b,
-        };
+        TEAMS[matchId] = { a: info.teama?.name || TEAMS[matchId]?.a, b: info.teamb?.name || TEAMS[matchId]?.b };
         STATUS[matchId] = status;
         if (info.timestamp_start) START[matchId] = info.timestamp_start;
-
         PUSHED_MATCHES[matchId] = {
           key: matchId, id: matchId,
           title: info.title || `${info.teama?.name || ""} vs ${info.teamb?.name || ""}`,
@@ -1306,11 +1118,9 @@ function handleLegacyMessage(m) {
           status, start_at: info.timestamp_start,
           teams: { a: { name: info.teama?.name || "" }, b: { name: info.teamb?.name || "" } },
         };
-
         const inTable = document.querySelector(`#fixture tr[data-key="${matchId}"]`);
         if (!inTable) scheduleFixtureRefresh();
       }
-
       if (matchId && S.matchKey === matchId) {
         const st = ms(matchId);
         if (live?.live_score) {
@@ -1324,12 +1134,10 @@ function handleLegacyMessage(m) {
         applyBat(st, m);
         if (info?.result) st.result = String(info.result);
         _handleOverend(st, live, matchId);
-        showStatus(matchId);
-        renderLive(matchId);
+        showStatus(matchId); renderLive(matchId);
       }
       break;
     }
-
     case "entity_ball_event": {
       if (!S.matchKey) break;
       if (m.entity_match_id && String(m.entity_match_id) !== S.matchKey) break;
@@ -1342,9 +1150,8 @@ function handleLegacyMessage(m) {
       const st = ms(S.matchKey);
       applyBat(st, m);
       handleEvent(S.matchKey, {
-        ev, over, ball: bn, xball: m.xball,
-        innings: m.innings, code: m.code, batsman_out: m.batsman_out,
-        bowler: m.bowler, striker: m.striker,
+        ev, over, ball: bn, xball: m.xball, innings: m.innings, code: m.code,
+        batsman_out: m.batsman_out, bowler: m.bowler, striker: m.striker,
       });
       if (m.score) {
         const sm = /(\d+)\s*[-/]\s*(\d+)/.exec(m.score);
@@ -1354,7 +1161,6 @@ function handleLegacyMessage(m) {
       if (m.teams && $("matchTeams")) $("matchTeams").textContent = m.teams;
       break;
     }
-
     case "match_update":
     case "entity_snapshot": {
       if (m.entity_match_id && S.matchKey && String(m.entity_match_id) !== S.matchKey) break;
@@ -1365,17 +1171,13 @@ function handleLegacyMessage(m) {
       if (sm) { st.runs = Number(sm[1]); st.wk = Number(sm[2]); st.has = true; }
       if (m.over) st.ov = fmtOvers(m.over);
       applyBat(st, m);
-      if (m.type === "entity_snapshot" && m.event && typeof m.event === "object" && m.event.type) {
-        handleLegacyMessage(m.event);
-      }
+      if (m.type === "entity_snapshot" && m.event && typeof m.event === "object" && m.event.type) handleLegacyMessage(m.event);
       renderLive(S.matchKey);
       break;
     }
-
     case "entity_match_info":
       if (m.teams && $("matchTeams")) $("matchTeams").textContent = m.teams;
       break;
-
     case "match_id_detected":
       if (m.match_id) {
         S.detectedMelbetId = m.match_id;
@@ -1383,64 +1185,34 @@ function handleLegacyMessage(m) {
         log(`# 🎯 Melbet match ${m.locked ? "(locked)" : "detected"}: ${m.match_id}`);
       }
       break;
-
     case "entity_active_match":
-      if (m.match_id) {
-        S.activeEntityId = m.match_id;
-        if ($("entityKey")) $("entityKey").value = m.match_id;
-      }
+      if (m.match_id) { S.activeEntityId = m.match_id; if ($("entityKey")) $("entityKey").value = m.match_id; }
       if (m.melbet_match_id && $("matchKey")) $("matchKey").value = m.melbet_match_id;
       break;
-
-    case "entity_push_status":
-      setEntityStatus(m.status, m.messages);
-      break;
-
+    case "entity_push_status": setEntityStatus(m.status, m.messages); break;
     case "verified":
       setVerified(true);
       log(`# ✅ Verified → melbet=${m.match_id || ""} entity=${m.entity_match_id || ""}`, "ok");
       break;
-
     case "unlocked":
-      setLock(false);
-      S.lockedMelbetId = null;
+      setLock(false); S.lockedMelbetId = null;
       if ($("matchKey")) $("matchKey").value = S.detectedMelbetId || "";
       break;
-
-    case "worker_error":
-      log(`# ⚠️ ${esc(m.worker || "")}: ${esc(m.message || "")}`, true);
-      break;
-
-    case "event_movement":
-      setBar("barClick", m.click || 0);
-      setBar("barOdds", m.odds || 0);
-      break;
-
+    case "worker_error": log(`# ⚠️ ${esc(m.worker || "")}: ${esc(m.message || "")}`, true); break;
+    case "event_movement": setBar("barClick", m.click || 0); setBar("barOdds", m.odds || 0); break;
     case "latency_update":
       if (typeof m.r === "number" && typeof m.b === "number") pieOnFast(m.r, m.b);
       break;
-
     case "bet_placed":
-      if (m.bet_type) {
-        bumpRingLegacy(m.bet_type);
-        log(`[BET PLACED] ${esc(m.bet_type)}`);
-      }
+      if (m.bet_type) { bumpRingLegacy(m.bet_type); log(`[BET PLACED] ${esc(m.bet_type)}`); }
       break;
-
-    case "guard_status":
-      setGuard(!!m.killed);
-      break;
-
+    case "guard_status": setGuard(!!m.killed); break;
     case "stake_update":
       if (m.stake && $("stakeInput")) $("stakeInput").value = m.stake;
       break;
-
     case "browser_status":
       if (!m.main) {
-        S.isLocked = false;
-        S.lockedMelbetId = null;
-        S.detectedMelbetId = null;
-        S.activeEntityId = null;
+        S.isLocked = false; S.lockedMelbetId = null; S.detectedMelbetId = null; S.activeEntityId = null;
         if ($("matchKey")) $("matchKey").value = "";
         setBrowserReady(false);
       } else {
@@ -1452,96 +1224,82 @@ function handleLegacyMessage(m) {
       }
       if (m.locked) setLock(true);
       if (m.verified) setVerified(true);
-      if (m.entity_key) {
-        S.activeEntityId = m.entity_key;
-        if ($("entityKey")) $("entityKey").value = m.entity_key;
-      }
+      if (m.entity_key) { S.activeEntityId = m.entity_key; if ($("entityKey")) $("entityKey").value = m.entity_key; }
       S.workerLaunched.batsman = !!m.batsman;
       S.workerLaunched.wicket = !!m.wicket;
       break;
-
     case "browser_closed":
       if (m.target === "main") {
-        S.active = false;
-        setActive(false);
+        S.active = false; setActive(false);
         if ($("matchKey")) $("matchKey").value = "";
-        if ($("verifyBtn")) {
-          $("verifyBtn").classList.remove("verified");
-          $("verifyBtn").textContent = "VERIFY";
-        }
-        setVerified(false);
-        setBrowserReady(false);
+        if ($("verifyBtn")) { $("verifyBtn").classList.remove("verified"); $("verifyBtn").textContent = "VERIFY"; }
+        setVerified(false); setBrowserReady(false);
         log(`# ⚠️ Main browser closed — UI reset`, "err");
       } else if (m.target) {
-        S.workerLaunched[m.target] = false;
-        setMulling(m.target, false);
+        S.workerLaunched[m.target] = false; setMulling(m.target, false);
         log(`# ⚠️ ${m.target} browser closed`, "err");
       }
       break;
-
     case "mulling_status":
       if (m.worker) setMulling(m.worker, !!m.enabled);
       break;
   }
 }
+function _handleOverend(st, live, matchId) {
+  const comms = Array.isArray(live?.commentaries) ? live.commentaries : [];
+  if (!comms.length) return;
+  let newest = null;
+  for (let i = comms.length - 1; i >= 0; i--) { if (comms[i] && comms[i].event === "overend") { newest = comms[i]; break; } }
+  if (!newest) return;
+  const oeNum = Number(newest.over);
+  if (isNaN(oeNum) || oeNum <= 0) return;
+  if (oeNum <= (st.lastOverendNum || 0)) return;
+  const oeId = `oe_${oeNum}_${newest.score || ""}`;
+  if (st.lastOverendId === oeId) return;
+  st.lastOverendId = oeId; st.lastOverendNum = oeNum;
+  clearBallTimers(st);
+  if (st._dismissTimer) { clearTimeout(st._dismissTimer); st._dismissTimer = null; }
+  st.phase = "over"; st.overNo = oeNum; st.cur = null; st.curOv = null; st.curBall = null; st.brk = "";
+  if (st.dotsOver == null || st.dotsOver < oeNum - 1) st.dotsOver = oeNum - 1;
+  renderBall(matchId);
+}
 
+/* ============================================================
+   STATE SETTERS
+   ============================================================ */
 function setEntityStatus(status, messages) {
   const el = $("entityStatus");
   if (!el) return;
   const s = String(status || "").toLowerCase();
   const suffix = messages != null ? ` (${messages})` : "";
-  if (s === "connected") {
-    el.textContent = `● Connected${suffix}`; el.style.color = "var(--green)";
-  } else if (s === "connecting") {
-    el.textContent = "◐ Connecting..."; el.style.color = "var(--yellow)";
-  } else if (s === "missing_token") {
-    el.textContent = "⚠ Missing token"; el.style.color = "var(--red)";
-  } else {
-    el.textContent = "○ Disconnected"; el.style.color = "var(--yellow)";
-  }
+  if (s === "connected") { el.textContent = `● Connected${suffix}`; el.style.color = "var(--green)"; }
+  else if (s === "connecting") { el.textContent = "◐ Connecting..."; el.style.color = "var(--yellow)"; }
+  else if (s === "missing_token") { el.textContent = "⚠ Missing token"; el.style.color = "var(--red)"; }
+  else { el.textContent = "○ Disconnected"; el.style.color = "var(--yellow)"; }
 }
-
-/* ============================================================
-   STATE SETTERS (Guard / Lock / Verified / BrowserReady / Mulling)
-   ============================================================ */
 function setGuard(killed) {
   S.guardKilled = !!killed;
   setPill("Guard", killed ? "offline" : "online", killed ? "Killed" : "Guard");
-  const b = $("bRestart");
-  if (!b) return;
+  const b = $("bRestart"); if (!b) return;
   b.style.background = killed ? "var(--red)" : "";
   b.style.borderColor = killed ? "var(--red)" : "";
   b.style.color = killed ? "#fff" : "";
   b.title = killed ? "Kill-switch ON — click to resume" : "Kill-switch: stop all bets";
   b.innerHTML = killed ? '<i class="fa-solid fa-play"></i>' : '<i class="fa-solid fa-ban"></i>';
 }
-
 function setLock(isOn) {
   S.isLocked = !!isOn;
-  const b = $("lockBtn");
-  if (!b) return;
-  if (isOn) {
-    b.className = "lock-btn locked";
-    b.innerHTML = '<i class="fa-solid fa-lock"></i> UNLOCK';
-  } else {
-    b.className = "lock-btn unlocked";
-    b.innerHTML = '<i class="fa-solid fa-lock-open"></i> LOCK';
-    setVerified(false);
-  }
+  const b = $("lockBtn"); if (!b) return;
+  if (isOn) { b.className = "lock-btn locked"; b.innerHTML = '<i class="fa-solid fa-lock"></i> UNLOCK'; }
+  else { b.className = "lock-btn unlocked"; b.innerHTML = '<i class="fa-solid fa-lock-open"></i> LOCK'; setVerified(false); }
 }
-
 function setVerified(isOn) {
   S.isVerified = !!isOn;
-  const b = $("verifyBtn");
-  if (!b) return;
+  const b = $("verifyBtn"); if (!b) return;
   b.classList.toggle("verified", isOn);
   b.textContent = isOn ? "VERIFIED ✓" : "VERIFY";
 }
-
-function setBrowserReady(ready) {
-  setPill("Browser", ready ? "online" : "offline", ready ? "Browser" : "Browser OFF");
-}
-
+function setBrowserReady(ready) { setPill("Browser", ready ? "online" : "offline", ready ? "Browser" : "Browser OFF"); }
 function setMulling(kind, on) {
   S.mulling[kind] = !!on;
   const cb = $(kind);
@@ -1555,35 +1313,7 @@ function setMulling(kind, on) {
 }
 
 /* ============================================================
-   OVEREND HANDLER (from entity push)
-   ============================================================ */
-function _handleOverend(st, live, matchId) {
-  const comms = Array.isArray(live?.commentaries) ? live.commentaries : [];
-  if (!comms.length) return;
-  let newest = null;
-  for (let i = comms.length - 1; i >= 0; i--) {
-    if (comms[i] && comms[i].event === "overend") { newest = comms[i]; break; }
-  }
-  if (!newest) return;
-  const oeNum = Number(newest.over);
-  if (isNaN(oeNum) || oeNum <= 0) return;
-  if (oeNum <= (st.lastOverendNum || 0)) return;
-  const oeId = `oe_${oeNum}_${newest.score || ""}`;
-  if (st.lastOverendId === oeId) return;
-  st.lastOverendId = oeId;
-  st.lastOverendNum = oeNum;
-  clearBallTimers(st);
-  if (st._dismissTimer) { clearTimeout(st._dismissTimer); st._dismissTimer = null; }
-  st.phase = "over";
-  st.overNo = oeNum;
-  st.cur = null; st.curOv = null; st.curBall = null;
-  st.brk = "";
-  if (st.dotsOver == null || st.dotsOver < oeNum - 1) st.dotsOver = oeNum - 1;
-  renderBall(matchId);
-}
-
-/* ============================================================
-   START / STOP
+   START / STOP / AUTH
    ============================================================ */
 function startAll() {
   if (S.started) return;
@@ -1597,34 +1327,15 @@ function stopAll() {
   pieOff();
   if (_baselineTimer) { clearTimeout(_baselineTimer); _baselineTimer = null; }
   if (_baselineAbort) { _baselineAbort.abort(); _baselineAbort = null; }
-  setActive(false);
-  resetBall();
+  setActive(false); resetBall();
   log("# Live listener stopped.");
 }
-
-/* ============================================================
-   SETTINGS
-   ============================================================ */
-function _readSettings() {
-  try { return JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}'); } catch { return {}; }
-}
-function _writeSettings(data) {
-  try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(data)); } catch {}
-}
-
-/* ============================================================
-   AUTH FLOW
-   ============================================================ */
 function showApp() {
   const gate = $("authGate"), root = $("appRoot");
   if (gate) gate.hidden = true;
   if (root) root.style.display = "";
-  startAll();
-  loadFixtures();
-  setLock(false);
-  setBrowserReady(false);
-  setGuard(false);
-  updateBarInit();
+  startAll(); loadFixtures(); setLock(false); setBrowserReady(false); setGuard(false);
+  setBar("barClick", 0); setBar("barOdds", 0);
 }
 function showGate() {
   const gate = $("authGate"), root = $("appRoot");
@@ -1632,37 +1343,177 @@ function showGate() {
   if (root) root.style.display = "none";
   stopAll();
 }
-function updateBarInit() {
-  setBar("barClick", 0);
-  setBar("barOdds", 0);
+
+/* ============================================================
+   ADMIN DROPDOWN
+   ============================================================ */
+function initAdminDropdown() {
+  const btn = $("bAdmin");
+  const dd  = $("adminDropdown");
+  if (!btn || !dd) return;
+
+  btn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const willOpen = dd.hidden;
+    dd.hidden = !willOpen;
+    btn.setAttribute("aria-expanded", String(willOpen));
+    if (willOpen) {
+      renderAdminCurrentUser();
+      renderAdminStatus();
+      loadAdminUsers();
+    }
+  });
+
+  document.addEventListener("click", (e) => {
+    if (!dd.hidden && !dd.contains(e.target) && !btn.contains(e.target)) {
+      dd.hidden = true;
+      btn.setAttribute("aria-expanded", "false");
+    }
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !dd.hidden) {
+      dd.hidden = true;
+      btn.setAttribute("aria-expanded", "false");
+    }
+  });
+
+  $("adminRefreshUsers")?.addEventListener("click", () => {
+    renderAdminCurrentUser(); renderAdminStatus(); loadAdminUsers();
+    log("# Admin panel refreshed");
+  });
+  $("adminLogoutBtn")?.addEventListener("click", () => $("logoutBtn")?.click());
+  $("adminAddUser")?.addEventListener("click", promptAddUser);
+}
+function renderAdminCurrentUser() {
+  let name = AUTH_USER;
+  try {
+    const raw = sessionStorage.getItem(AUTH_KEY);
+    if (raw === "1") name = AUTH_USER;
+    else { const parsed = JSON.parse(raw || "null"); name = parsed?.username || AUTH_USER; }
+  } catch {}
+  const display = name || "admin";
+  if ($("adminUserName")) $("adminUserName").textContent = display;
+  if ($("adminAvatar"))   $("adminAvatar").textContent   = display.slice(0, 1).toUpperCase();
+  if ($("adminUserRole")) $("adminUserRole").textContent = display === AUTH_USER ? "Super Admin" : "Operator";
+  if ($("adminUserMeta")) {
+    const ts = Number(sessionStorage.getItem(AUTH_KEY + ":ts")) || Date.now();
+    $("adminUserMeta").textContent = `Session started ${new Date(ts).toLocaleTimeString()}`;
+  }
+}
+function renderAdminStatus() {
+  const list = $("adminStatusList"); if (!list) return;
+  const mullingOn = Object.entries(S.mulling).filter(([, v]) => v).map(([k]) => k);
+  const wsOpen = S.ws && S.ws.readyState === WebSocket.OPEN;
+  const rows = [
+    { label: "Guard",    val: S.guardKilled ? "KILLED" : "OK",      cls: S.guardKilled ? "val-off" : "val-ok" },
+    { label: "Lock",     val: S.isLocked ? "LOCKED" : "OFF",        cls: S.isLocked ? "val-warn" : "" },
+    { label: "Verified", val: S.isVerified ? "YES" : "NO",          cls: S.isVerified ? "val-ok" : "" },
+    { label: "WS",       val: wsOpen ? "OPEN" : "CLOSED",            cls: wsOpen ? "val-ok" : "val-off" },
+    { label: "Active",   val: S.activeEntityId || S.matchKey || "—", cls: "" },
+    { label: "Mulling",  val: mullingOn.length ? mullingOn.join(",") : "none", cls: mullingOn.length ? "val-warn" : "" },
+  ];
+  list.innerHTML = rows.map(r => `<div class="admin-status-row"><span>${esc(r.label)}</span><span class="${r.cls}">${esc(r.val)}</span></div>`).join("");
+}
+async function loadAdminUsers() {
+  const list = $("adminUsersList"); if (!list) return;
+  list.innerHTML = '<div class="admin-users-empty"><i class="fa-solid fa-circle-notch fa-spin"></i> Loading…</div>';
+  let users = [];
+  try {
+    const res = await fetch(`${API_BASE}/api/users`, { credentials: "include" });
+    if (res.ok) {
+      const j = await res.json();
+      users = j.users || j.data || (Array.isArray(j) ? j : []);
+    }
+  } catch (_) {}
+  if (!Array.isArray(users) || !users.length) {
+    users = [
+      { id: "1", username: AUTH_USER, role: "Super Admin", status: "active", last_login: Date.now() },
+      { id: "2", username: "operator1", role: "Operator", status: "active", last_login: null },
+      { id: "3", username: "operator2", role: "Operator", status: "active", last_login: null },
+      { id: "4", username: "viewer",    role: "Viewer",   status: "disabled", last_login: null },
+    ];
+  }
+  renderAdminUsers(users);
+}
+function renderAdminUsers(users) {
+  const list = $("adminUsersList"); if (!list) return;
+  if (!users.length) { list.innerHTML = '<div class="admin-users-empty">No users</div>'; return; }
+  list.innerHTML = users.map(u => {
+    const name = u.username || "?";
+    const initial = name.slice(0, 1).toUpperCase();
+    const role = u.role || "User";
+    const status = (u.status || "active").toLowerCase();
+    const statusCls = status === "active" ? "ok" : status === "disabled" ? "off" : "warn";
+    return `
+      <div class="admin-user-row" data-user="${esc(name)}">
+        <div class="admin-user-avatar small">${esc(initial)}</div>
+        <div class="admin-user-row-info">
+          <div class="admin-user-row-name">${esc(name)}</div>
+          <div class="admin-user-row-role">${esc(role)}</div>
+        </div>
+        <span class="admin-user-badge ${statusCls}">${esc(status)}</span>
+        <button type="button" class="admin-user-action" data-action="edit" data-user="${esc(name)}" title="Edit">
+          <i class="fa-solid fa-pen"></i>
+        </button>
+        <button type="button" class="admin-user-action danger" data-action="delete" data-user="${esc(name)}" title="Delete">
+          <i class="fa-solid fa-trash"></i>
+        </button>
+      </div>`;
+  }).join("");
+  list.querySelectorAll(".admin-user-action").forEach(b => {
+    b.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      const user = b.dataset.user, act = b.dataset.action;
+      if (act === "edit")   await promptEditUser(user);
+      if (act === "delete") await promptDeleteUser(user);
+    });
+  });
+}
+async function promptAddUser() {
+  const username = prompt("New username:"); if (!username) return;
+  const role = (prompt("Role (admin/operator/viewer):", "operator") || "operator").toLowerCase();
+  const password = prompt("Password:") || "";
+  if (!password) return log("# Password required", true);
+  try {
+    const res = await postJson("/api/users", { username, role, password });
+    if (res?.status === "success") { log(`# ✅ User created: ${esc(username)}`, "ok"); loadAdminUsers(); }
+    else log(`# ❌ ${esc(res?.message || "Create failed")}`, "err");
+  } catch (e) { log(`# ❌ ${esc(e.message)}`, "err"); }
+}
+async function promptEditUser(username) {
+  const role = prompt(`New role for "${username}" (admin/operator/viewer):`, "operator"); if (!role) return;
+  try {
+    const res = await postJson(`/api/users/${encodeURIComponent(username)}`, { role: role.toLowerCase() });
+    if (res?.status === "success") { log(`# ✅ User updated: ${esc(username)}`, "ok"); loadAdminUsers(); }
+    else log(`# ❌ ${esc(res?.message || "Update failed")}`, "err");
+  } catch (e) { log(`# ❌ ${esc(e.message)}`, "err"); }
+}
+async function promptDeleteUser(username) {
+  const ok = await confirmDialog(`Delete user "${username}"?`, "এই ইউজারটি মুছে ফেললে আর লগইন করতে পারবে না। নিশ্চিত?", true);
+  if (!ok) return;
+  try {
+    const res = await postJson(`/api/users/${encodeURIComponent(username)}/delete`, {});
+    if (res?.status === "success") { log(`# User deleted: ${esc(username)}`, "warn"); loadAdminUsers(); }
+    else log(`# ❌ ${esc(res?.message || "Delete failed")}`, "err");
+  } catch (e) { log(`# ❌ ${esc(e.message)}`, "err"); }
 }
 
 /* ============================================================
    WIRE UP
    ============================================================ */
 window.addEventListener("DOMContentLoaded", () => {
-  /* ─── CHART.JS PIE ─── */
   const canvasEl = $("latChart");
   if (canvasEl && window.Chart) {
     chart = new Chart(canvasEl, {
       type: "pie",
-      data: {
-        labels: ["R", "B"],
-        datasets: [{ data: [1, 1], backgroundColor: [GREY, GREY], borderColor: "#fff", borderWidth: 1.5 }]
-      },
-      options: {
-        responsive: false, maintainAspectRatio: false, animation: false,
-        plugins: { legend: { display: false }, tooltip: { enabled: false } }
-      }
+      data: { labels: ["R", "B"], datasets: [{ data: [1, 1], backgroundColor: [GREY, GREY], borderColor: "#fff", borderWidth: 1.5 }] },
+      options: { responsive: false, maintainAspectRatio: false, animation: false, plugins: { legend: { display: false }, tooltip: { enabled: false } } }
     });
-  } else if (canvasEl && !window.Chart) {
-    log("# Chart.js not loaded — pie chart disabled", true);
-  }
+  } else if (canvasEl && !window.Chart) log("# Chart.js not loaded — pie chart disabled", true);
 
-  /* ─── RINGS ─── */
   initRings();
+  initAdminDropdown();
 
-  /* ─── AUTH ─── */
   if (AUTH_ENABLED) {
     if (sessionStorage.getItem(AUTH_KEY) === "1") showApp();
     else showGate();
@@ -1673,11 +1524,10 @@ window.addEventListener("DOMContentLoaded", () => {
       const p = $("authPass").value;
       if (u === AUTH_USER && p === AUTH_PASS) {
         sessionStorage.setItem(AUTH_KEY, "1");
+        sessionStorage.setItem(AUTH_KEY + ":ts", String(Date.now()));
         setErr("authErr", "");
         showApp();
-      } else {
-        setErr("authErr", "ভুল ইউজারনেম বা পাসওয়ার্ড");
-      }
+      } else setErr("authErr", "ভুল ইউজারনেম বা পাসওয়ার্ড");
     });
 
     $("logoutBtn")?.addEventListener("click", async () => {
@@ -1686,21 +1536,14 @@ window.addEventListener("DOMContentLoaded", () => {
         if (!ok) return;
       }
       sessionStorage.removeItem(AUTH_KEY);
+      sessionStorage.removeItem(AUTH_KEY + ":ts");
       showGate();
     });
-  } else {
-    showApp();
-  }
+  } else showApp();
 
-  /* ─── TERMINAL CLEAR ─── */
-  $("clearTerminal")?.addEventListener("click", () => {
-    if (EL.terminal) EL.terminal.innerHTML = "";
-  });
-
-  /* ─── FIXTURE REFRESH ─── */
+  $("clearTerminal")?.addEventListener("click", () => { if (EL.terminal) EL.terminal.innerHTML = ""; });
   $("refreshFixtures")?.addEventListener("click", () => loadFixtures());
 
-  /* ─── LAUNCH MAIN BROWSER ─── */
   async function launchMain() {
     const url = $("site")?.value.trim() || "";
     if (!url) { setErr("errSite", "Website URL required"); return; }
@@ -1713,21 +1556,10 @@ window.addEventListener("DOMContentLoaded", () => {
   $("submitSiteBtn")?.addEventListener("click", () => withBusy($("submitSiteBtn"), launchMain));
   $("bAuto")?.addEventListener("click", () => withBusy($("bAuto"), launchMain));
 
-  /* ─── ADMIN (status log) ─── */
-  $("bAdmin")?.addEventListener("click", () => {
-    log(`# Status → Guard:${S.guardKilled ? "KILLED" : "OK"} · Lock:${S.isLocked ? "LOCKED" : "OFF"} · Verified:${S.isVerified ? "YES" : "NO"} · Active:${S.activeEntityId || "-"} · Mulling:${Object.entries(S.mulling).filter(([,v])=>v).map(([k])=>k).join(",")||"none"}`);
-    loadFixtures(true);
-  });
-
-  /* ─── KILL-SWITCH (bRestart) ─── */
   $("bRestart")?.addEventListener("click", async () => {
     const arming = !S.guardKilled;
     if (arming) {
-      const ok = await confirmDialog(
-        "Engage Kill-Switch?",
-        "সমস্ত worker ও বেট প্লেসমেন্ট তাৎক্ষণিক বন্ধ হবে। আপনি Resume না করা পর্যন্ত কোনো বেট যাবে না।",
-        true
-      );
+      const ok = await confirmDialog("Engage Kill-Switch?", "সমস্ত worker ও বেট প্লেসমেন্ট তাৎক্ষণিক বন্ধ হবে। আপনি Resume না করা পর্যন্ত কোনো বেট যাবে না।", true);
       if (!ok) return;
     }
     await withBusy($("bRestart"), async () => {
@@ -1737,7 +1569,6 @@ window.addEventListener("DOMContentLoaded", () => {
     });
   });
 
-  /* ─── STOP (bStop) ─── */
   $("bStop")?.addEventListener("click", async () => {
     if (Object.values(S.mulling).some(Boolean)) {
       const ok = await confirmDialog("Stop All Workers?", "সব চলমান মুলিং ও ব্রাউজার বন্ধ হবে। নিশ্চিত?", true);
@@ -1746,14 +1577,11 @@ window.addEventListener("DOMContentLoaded", () => {
     await withBusy($("bStop"), async () => {
       log("# Stop requested — disarming all workers…", "warn");
       try { await postJson("/api/stop-all", {}); } catch {}
-      stopAll();
-      setActive(false);
-      blankViewport();
+      stopAll(); setActive(false); blankViewport();
       log("# ✅ All stopped");
     });
   });
 
-  /* ─── MATCH URL PARSE (debounced) ─── */
   let parseTimer = null;
   $("matchUrl")?.addEventListener("input", () => {
     clearTimeout(parseTimer);
@@ -1766,13 +1594,10 @@ window.addEventListener("DOMContentLoaded", () => {
         if ($("matchKey")) $("matchKey").value = res.match_id;
         setErr("errMatchUrl", "");
         log(`# Match URL থেকে match ID: ${res.match_id}`);
-      } else {
-        setErr("errMatchUrl", res?.message || "URL থেকে match key পাওয়া যায়নি");
-      }
+      } else setErr("errMatchUrl", res?.message || "URL থেকে match key পাওয়া যায়নি");
     }, 400);
   });
 
-  /* ─── LOCK ─── */
   $("lockBtn")?.addEventListener("click", async () => {
     if (!S.isLocked) {
       const mid = ($("matchKey")?.value || "").trim();
@@ -1780,11 +1605,8 @@ window.addEventListener("DOMContentLoaded", () => {
       setErr("errMatchKey", "");
       await withBusy($("lockBtn"), async () => {
         const res = await postJson("/api/lock", { match_id: mid });
-        if (res?.status === "success") {
-          S.lockedMelbetId = res.match_id || mid;
-          setLock(true);
-          log(`# 🔒 Locked: ${S.lockedMelbetId}`, "ok");
-        } else log(`# ❌ ${res?.message || "Lock failed"}`, "err");
+        if (res?.status === "success") { S.lockedMelbetId = res.match_id || mid; setLock(true); log(`# 🔒 Locked: ${S.lockedMelbetId}`, "ok"); }
+        else log(`# ❌ ${res?.message || "Lock failed"}`, "err");
       });
     } else {
       if (Object.values(S.mulling).some(Boolean)) {
@@ -1797,30 +1619,22 @@ window.addEventListener("DOMContentLoaded", () => {
       });
     }
   });
-
   $("resetLockBtn")?.addEventListener("click", async () => {
     await withBusy($("resetLockBtn"), async () => {
       try { await postJson("/api/unlock", {}); } catch {}
-      setLock(false);
-      log("# Lock reset");
+      setLock(false); log("# Lock reset");
     });
   });
 
-  /* ─── VERIFY ─── */
   $("verifyBtn")?.addEventListener("click", async () => {
     if (S.isVerified) return;
     const url = $("matchUrl")?.value.trim() || "";
     if (!url) { setErr("errMatchUrl", "Match URL required"); return; }
     if (!S.isLocked) { setErr("errMatchUrl", "আগে LOCK করুন"); return; }
-    if (!S.selectedEntityId && !($("entityKey")?.value || "").trim()) {
-      setErr("errEntityKey", "আগে একটি fixture সিলেক্ট করুন");
-      return;
-    }
+    if (!S.selectedEntityId && !($("entityKey")?.value || "").trim()) { setErr("errEntityKey", "আগে একটি fixture সিলেক্ট করুন"); return; }
     const mid = ($("matchKey")?.value || "").trim();
     if (!mid) { setErr("errMatchKey", "Melbet match ID missing"); return; }
-    setErr("errMatchUrl", "");
-    setErr("errEntityKey", "");
-    setErr("errMatchKey", "");
+    setErr("errMatchUrl", ""); setErr("errEntityKey", ""); setErr("errMatchKey", "");
     await withBusy($("verifyBtn"), async () => {
       log("# Verifying match URL…");
       const res = await postJson("/api/verify-match-url", {
@@ -1829,47 +1643,30 @@ window.addEventListener("DOMContentLoaded", () => {
         format: S.selectedFormat || ($("type")?.value || ""),
         title: S.selectedFixture?.title || "",
       });
-      if (res?.status === "success") {
-        setVerified(true);
-        log(`# ✅ Verified → melbet=${res.match_id || mid} entity=${res.entity_match_id || ""}`, "ok");
-      } else {
-        log(`# ❌ ${res?.message || "Verify failed"}`, "err");
-        setErr("errMatchUrl", res?.message || "Verification failed");
-      }
+      if (res?.status === "success") { setVerified(true); log(`# ✅ Verified → melbet=${res.match_id || mid} entity=${res.entity_match_id || ""}`, "ok"); }
+      else { log(`# ❌ ${res?.message || "Verify failed"}`, "err"); setErr("errMatchUrl", res?.message || "Verification failed"); }
     });
   });
+  $("resetVerifyBtn")?.addEventListener("click", () => { setVerified(false); log("# Verify reset"); });
 
-  $("resetVerifyBtn")?.addEventListener("click", () => {
-    setVerified(false);
-    log("# Verify reset");
-  });
-
-  /* ─── PROXY ─── */
   $("applyProxyBtn")?.addEventListener("click", async () => {
     const proxy = $("proxyInput")?.value.trim() || "";
     if (!proxy) return log("# Proxy URL required", true);
     try {
       const res = await postJson("/api/proxy/apply", { proxy });
       if (res?.status === "success") {
-        if ($("proxyStatus")) {
-          $("proxyStatus").textContent = `Active: ${proxy}`;
-          $("proxyStatus").style.color = "var(--green)";
-        }
+        if ($("proxyStatus")) { $("proxyStatus").textContent = `Active: ${proxy}`; $("proxyStatus").style.color = "var(--green)"; }
         log("# ✅ Proxy applied");
       } else log(`# ❌ ${esc(res?.message || "Proxy apply failed")}`, true);
     } catch (err) { log(`# ❌ ${esc(err.message)}`, true); }
   });
   $("resetProxyBtn")?.addEventListener("click", async () => {
     if ($("proxyInput")) $("proxyInput").value = "";
-    if ($("proxyStatus")) {
-      $("proxyStatus").textContent = "No proxy active";
-      $("proxyStatus").style.color = "var(--text-muted)";
-    }
+    if ($("proxyStatus")) { $("proxyStatus").textContent = "No proxy active"; $("proxyStatus").style.color = "var(--text-muted)"; }
     try { await postJson("/api/proxy/reset", {}); } catch {}
     log("# Proxy reset");
   });
 
-  /* ─── STAKE ─── */
   async function applyStake(val) {
     const s = Number(val);
     if (!Number.isFinite(s) || s < 1) return log("# ❌ Invalid stake", true);
@@ -1877,30 +1674,23 @@ window.addEventListener("DOMContentLoaded", () => {
       const res = await postJson("/api/stake", { stake: s });
       if (res?.status === "success") {
         if ($("stakeInput")) $("stakeInput").value = s;
-        document.querySelectorAll(".stake-preset").forEach(b => {
-          b.classList.toggle("active", Number(b.dataset.stake) === s);
-        });
+        document.querySelectorAll(".stake-preset").forEach(b => b.classList.toggle("active", Number(b.dataset.stake) === s));
         log(`# ✅ Stake = ${s}`);
       } else log(`# ❌ ${esc(res?.message || "Stake apply failed")}`, true);
     } catch (err) { log(`# ❌ ${esc(err.message)}`, true); }
   }
   $("applyStakeBtn")?.addEventListener("click", () => applyStake($("stakeInput")?.value));
   $("resetStakeBtn")?.addEventListener("click", () => applyStake(15));
-  document.querySelectorAll(".stake-preset").forEach(btn => {
-    btn.addEventListener("click", () => applyStake(btn.dataset.stake));
-  });
+  document.querySelectorAll(".stake-preset").forEach(btn => btn.addEventListener("click", () => applyStake(btn.dataset.stake)));
 
-  /* ─── BET-OPTION CHECKBOXES (worker launch) ─── */
   document.querySelectorAll("input.radio-look[data-kind]").forEach(cb => {
     cb.addEventListener("change", async () => {
       const kind = cb.dataset.kind;
       const target = $(cb.dataset.target);
       if (!cb.checked) { if (target) target.hidden = true; return; }
-
       document.querySelectorAll("input.radio-look[data-kind]").forEach(o => {
         if (o !== cb) { o.checked = false; const t = $(o.dataset.target); if (t) t.hidden = true; }
       });
-
       if (kind === "batsman" || kind === "wicket") {
         if (!S.workerLaunched[kind]) {
           const url = $("site")?.value.trim() || "";
@@ -1911,67 +1701,46 @@ window.addEventListener("DOMContentLoaded", () => {
             S.workerLaunched[kind] = true;
             log(`# ✅ ${kind} browser opened — login + open verified match URL manually`, "ok");
             if (target) target.hidden = false;
-          } else {
-            cb.checked = false;
-            log(`# ❌ ${kind} launch failed: ${res?.message || ""}`, "err");
-          }
+          } else { cb.checked = false; log(`# ❌ ${kind} launch failed: ${res?.message || ""}`, "err"); }
         } else if (target) target.hidden = false;
       } else if (target) target.hidden = false;
     });
   });
 
-  /* ─── MULLING ON ─── */
   document.querySelectorAll(".mulling-btn").forEach(btn => {
     btn.addEventListener("click", async () => {
-      const kind = btn.dataset.kind;
-      if (!kind) return;
+      const kind = btn.dataset.kind; if (!kind) return;
       const wanted = !S.mulling[kind];
       if (wanted) {
         if (S.guardKilled) { log("# Kill-switch ON — আগে Resume করুন", "err"); return; }
         if (!S.isVerified) { log("# Verify a match first", "err"); return; }
-        if (!S.activeEntityId && !($("entityKey")?.value || "").trim()) {
-          log("# No active entity match", "err"); return;
-        }
-        if ((kind === "batsman" || kind === "wicket") && !S.workerLaunched[kind]) {
-          log(`# Open ${kind} browser first (click checkbox)`, "err"); return;
-        }
-        const ok = await confirmDialog(
-          `${kind.toUpperCase()} Mulling চালু?`,
-          `${kind} worker সক্রিয়ভাবে বেট প্লেস শুরু করবে। নিশ্চিত?`,
-          false
-        );
+        if (!S.activeEntityId && !($("entityKey")?.value || "").trim()) { log("# No active entity match", "err"); return; }
+        if ((kind === "batsman" || kind === "wicket") && !S.workerLaunched[kind]) { log(`# Open ${kind} browser first (click checkbox)`, "err"); return; }
+        const ok = await confirmDialog(`${kind.toUpperCase()} Mulling চালু?`, `${kind} worker সক্রিয়ভাবে বেট প্লেস শুরু করবে। নিশ্চিত?`, false);
         if (!ok) return;
       }
       await withBusy(btn, async () => {
         log(`# ${kind} mulling → ${wanted ? "ON" : "OFF"}…`);
         const res = await postJson(`/api/mulling/${kind}`, { enabled: wanted });
-        if (res?.status === "success") {
-          setMulling(kind, wanted);
-          log(`# ✅ ${res.message || `${kind} mulling ${wanted ? "ON" : "OFF"}`}`, "ok");
-        } else log(`# ❌ ${res?.message || "Mulling failed"}`, "err");
+        if (res?.status === "success") { setMulling(kind, wanted); log(`# ✅ ${res.message || `${kind} mulling ${wanted ? "ON" : "OFF"}`}`, "ok"); }
+        else log(`# ❌ ${res?.message || "Mulling failed"}`, "err");
       });
     });
   });
 
-  /* ─── MULLING STOP ─── */
   document.querySelectorAll(".btns .stop").forEach(btn => {
     btn.addEventListener("click", async () => {
       const kind = btn.dataset.kind;
       if (!kind || !S.mulling[kind]) return;
       await withBusy(btn, async () => {
         const res = await postJson(`/api/mulling/${kind}`, { enabled: false });
-        if (res?.status === "success") {
-          setMulling(kind, false);
-          log(`# ${kind} mulling stopped`, "warn");
-        }
+        if (res?.status === "success") { setMulling(kind, false); log(`# ${kind} mulling stopped`, "warn"); }
       });
     });
   });
 
-  /* ─── ACTIVE MATCH ─── */
   $("activeBtn")?.addEventListener("click", activateMatch);
 
-  /* ─── VISIBILITY ─── */
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {
       loadFixtures(true);
@@ -1980,17 +1749,11 @@ window.addEventListener("DOMContentLoaded", () => {
     }
   });
 
-  /* ─── POLLING ─── */
   setInterval(() => loadFixtures(true), FIXTURE_POLL_MS);
 
-  /* ─── BEFOREUNLOAD GUARD ─── */
   window.addEventListener("beforeunload", (e) => {
-    if (Object.values(S.mulling).some(Boolean)) {
-      e.preventDefault();
-      e.returnValue = "";
-    }
+    if (Object.values(S.mulling).some(Boolean)) { e.preventDefault(); e.returnValue = ""; }
   });
 
-  /* ─── INIT BALL ─── */
   setBallIdle();
 });
