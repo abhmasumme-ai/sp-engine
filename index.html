@@ -9,7 +9,7 @@
 </head>
 <body>
 
-<!-- ===== AUTH GATE (client-side demo only; replace with server auth in production) ===== -->
+<!-- ===== AUTH GATE ===== -->
 <div id="authGate" class="auth-gate" hidden>
   <form id="authForm" class="auth-card" autocomplete="off">
     <h2><i class="fa-solid fa-shield-halved"></i> Control Panel Login</h2>
@@ -35,7 +35,55 @@
 
     <div class="ctrl">
       <div>server: <span id="entityStatus" style="color:var(--yellow);font-weight:600;">○ Disconnected</span></div>
-      <div>Admin<button id="bAdmin" title="Status"><i class="fa-solid fa-gear"></i></button></div>
+
+      <!-- Admin button with dropdown -->
+      <div class="admin-wrap">
+        Admin
+        <button id="bAdmin" title="Admin panel" aria-haspopup="true" aria-expanded="false">
+          <i class="fa-solid fa-gear"></i>
+        </button>
+
+        <div id="adminDropdown" class="admin-dropdown" hidden>
+          <div class="admin-section-hdr">
+            <i class="fa-solid fa-user-shield"></i> User Details
+          </div>
+          <div class="admin-user-card">
+            <div class="admin-user-avatar" id="adminAvatar">A</div>
+            <div class="admin-user-info">
+              <div class="admin-user-name" id="adminUserName">admin</div>
+              <div class="admin-user-role" id="adminUserRole">Super Admin</div>
+              <div class="admin-user-meta" id="adminUserMeta">—</div>
+            </div>
+          </div>
+
+          <div class="admin-section-hdr">
+            <i class="fa-solid fa-circle-info"></i> System Status
+          </div>
+          <div class="admin-status-list" id="adminStatusList">
+            <div class="admin-status-row"><span>Guard</span><span class="val-ok">OK</span></div>
+          </div>
+
+          <div class="admin-section-hdr">
+            <i class="fa-solid fa-users"></i> User Administration
+            <button id="adminAddUser" class="admin-add-btn" title="Add user">
+              <i class="fa-solid fa-user-plus"></i>
+            </button>
+          </div>
+          <div class="admin-users-list" id="adminUsersList">
+            <div class="admin-users-empty">Loading…</div>
+          </div>
+
+          <div class="admin-footer">
+            <button id="adminRefreshUsers" class="admin-footer-btn">
+              <i class="fa-solid fa-rotate"></i> Refresh
+            </button>
+            <button id="adminLogoutBtn" class="admin-footer-btn danger">
+              <i class="fa-solid fa-right-from-bracket"></i> Logout
+            </button>
+          </div>
+        </div>
+      </div>
+
       <div>launcher<button id="bAuto" title="Auto"><i class="fa-solid fa-rocket"></i></button></div>
       <div>kill<button id="bRestart" title="Restart"><i class="fa-solid fa-ban"></i></button></div>
       <div>Stop<button id="bStop" title="Stop"><i class="fa-solid fa-power-off"></i></button></div>
@@ -49,7 +97,6 @@
         <div class="tag"><i class="fa-solid fa-compass"></i> Navigation</div>
         <form class="box" id="adminForm" autocomplete="off">
 
-          <!-- ===== PROXY ===== -->
           <label for="proxyInput">PROXY</label>
           <div class="input-row">
             <input id="proxyInput" class="url-input" placeholder="http://user:pass@host:port">
@@ -60,7 +107,6 @@
 
           <div class="sep"></div>
 
-          <!-- ===== WEBSITE URL ===== -->
           <label for="site">WEBSITE URL <span style="color:var(--red)">*</span></label>
           <input id="site" name="site" class="url-input" value="https://melbet-7626.pro" placeholder="https://...">
           <small id="errSite" class="field-err" hidden></small>
@@ -70,7 +116,6 @@
 
           <div class="sep"></div>
 
-          <!-- ===== MATCH URL ===== -->
           <label for="matchUrl">MATCH URL</label>
           <input id="matchUrl" class="url-input" placeholder="Copy from Chrome URL bar">
           <small id="errMatchUrl" class="field-err" hidden></small>
@@ -85,7 +130,6 @@
 
           <div class="sep"></div>
 
-          <!-- ===== KEYS ===== -->
           <label for="matchKey">MELBET MATCH KEY</label>
           <input id="matchKey" name="matchId" readonly placeholder="Open a match in browser">
           <small id="errMatchKey" class="field-err" hidden></small>
@@ -108,7 +152,6 @@
 
           <div class="sep"></div>
 
-          <!-- ===== BET STAKE ===== -->
           <label for="stakeInput">BET STAKE (৳)</label>
           <div class="input-row">
             <input id="stakeInput" type="number" min="1" step="1" placeholder="15">
@@ -125,7 +168,6 @@
             <button type="button" class="stake-preset" data-stake="5000">5000</button>
           </div>
 
-          <!-- ===== BET OPTIONS ===== -->
           <div class="option-group" data-group="Delivery">
             <div class="option-row">
               <label for="delivery">DELIVERY RUN OVER/UNDER</label>
@@ -173,7 +215,6 @@
     <div class="right-area">
       <div class="left-stack">
 
-        <!-- ===== VIEWPORT ===== -->
         <div>
           <div class="tag"><i class="fa-solid fa-video"></i> Viewport</div>
           <div class="viewport">
@@ -194,7 +235,6 @@
           </div>
         </div>
 
-        <!-- ===== FIXTURE ===== -->
         <div>
           <div class="tag">
             <i class="fa-regular fa-file-lines"></i> Fixture
@@ -211,7 +251,6 @@
           </div>
         </div>
 
-        <!-- ===== TERMINAL ===== -->
         <div>
           <div class="tag">
             <i class="fa-solid fa-terminal"></i> Terminal
@@ -221,7 +260,6 @@
         </div>
       </div>
 
-      <!-- ===== RIGHT SIDEBAR ===== -->
       <div class="right-sidebar">
         <div>
           <div class="tag"><i class="fa-regular fa-hand-pointer"></i> Event movement</div>
