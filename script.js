@@ -1652,7 +1652,7 @@ window.addEventListener("DOMContentLoaded", () => {
       type: "pie",
       data: {
         labels: ["R", "B"],
-        datasets: [{ data: [1, 1], backgroundColor: [GREY, GREY], borderColor: "#1a1d28", borderWidth: 2 }]
+        datasets: [{ data: [1, 1], backgroundColor: [GREY, GREY], borderColor: "#fff", borderWidth: 1.5 }]
       },
       options: {
         responsive: false,
