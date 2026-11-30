@@ -546,13 +546,17 @@ def fetch_entity_fixtures(status: str) -> list:
 
 def fetch_entity_live(mid: str) -> dict:
     q = urlencode({"token": ENTITY_API_TOKEN})
-    req = URLRequest(f"{ENTITY_REST_BASE}/matches/{mid}/live?{q}",
+    req = URLRequest(f"{ENTITY_REST_BASE}/matches/{mid}/info?{q}",
                      headers={"Accept": "application/json"})
     try:
         with urlopen(req, timeout=15) as r:
             data = json.loads(r.read().decode("utf-8"))
     except HTTPError as e:
-        raise RuntimeError(f"Entity REST HTTP {e.code}") from None
+        try:
+            body = e.read().decode("utf-8", "replace")[:200]
+        except Exception:
+            body = ""
+        raise RuntimeError(f"Entity REST HTTP {e.code} {body}") from None
     except (URLError, TimeoutError, json.JSONDecodeError) as e:
         raise RuntimeError(f"Entity REST ({type(e).__name__})") from None
     if not isinstance(data, dict) or data.get("status") != "ok":
@@ -574,7 +578,8 @@ async def _preview_rest_fill(mid: str):
         return
     li = resp.get("live") if isinstance(resp.get("live"), dict) else resp
     st = entity_last_state.setdefault(mid, {})
-    mi = (entity_last_raw.get(mid) or {}).get("match_info") or {}
+    mi = (resp.get("match_info") if isinstance(resp.get("match_info"), dict)
+          else ((entity_last_raw.get(mid) or {}).get("match_info") or {}))
     entity_last_raw[mid] = {"match_info": mi, "live": li}
     _update_bat_state(st, mi, li, {})
     print(f"[preview-rest] {mid} ok keys={list(li.keys())[:12]}")
